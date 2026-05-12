@@ -147,8 +147,8 @@ def get_sleep_regularity(cur, mac: str, target_date: date) -> dict:
     # Bedtime is "evening" -- but stored datetime.start_time is in date that may be the
     # *previous* day (e.g. went to bed at 23:00 last night). Wrap-around fix: if
     # any start is < 12h, treat it as +24h for std calc.
-    bedtimes = [r[0] for r in rows]
-    waketimes = [r[1] for r in rows]
+    bedtimes = [float(r[0]) for r in rows]
+    waketimes = [float(r[1]) for r in rows]
     bedtimes = [b + 86400 if b < 43200 else b for b in bedtimes]  # if before noon, add 24h
 
     import statistics
