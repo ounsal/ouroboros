@@ -98,15 +98,28 @@ order.
 **Pre-conditions:** Slice 0 done. Android Studio + AVD installed. The
 `BleSource` interface designed.
 
+**Locked decisions (2026-05-12):**
+- BLE library: **Kable** (Kotlin coroutines BLE) -- maps cleanly to the
+  async Python collector we are porting.
+- Local DB: **Room** -- modern Android default; column names mirror
+  Postgres `ring.*` schema.
+- Sync transport: **REST** against a new lightweight FastAPI service on
+  the GPU server, in its own container (must not touch `catlo` per the
+  global stability rule).
+- Project layout: **monorepo** -- `android/` inside this repo. Package
+  `com.ouroboros.ring`. minSdk 28 (Android 9), targetSdk 34 (Android 14).
+- Gemma runtime choice deferred to Slice 4.
+
 **Scope:**
-- Kotlin Android app skeleton (package `com.ouroboros.ring`).
+- Kotlin Android app skeleton in `android/` (package `com.ouroboros.ring`).
 - `BleSource` interface with two implementations:
-  - `RealBleSource`: scans for ring MAC, GATT connect, characteristic
-    handshake, HR record pulls. Ports the relevant `ring_collector.py`
-    code paths.
+  - `RealBleSource` (Kable-backed): scans for ring MAC, GATT connect,
+    characteristic handshake, HR record pulls. Ports the relevant
+    `ring_collector.py` code paths.
   - `RecordedBleSource`: replays a captured BLE trace. Enables 100%
     emulator dev for everything downstream of BLE.
-- Local SQLite (Room) with a `heart_rate` table mirroring `ring.heart_rate`.
+- Local Room database with a `heart_rate` entity mirroring
+  `ring.heart_rate` column names.
 - Minimal UI: "last reading" screen.
 
 **Acceptance:**
