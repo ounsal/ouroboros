@@ -1,0 +1,14 @@
+{"_event":"scan","macs":["07:35:00:01:f7:26"]}
+{"_event":"connect","mac":"07:35:00:01:f7:26"}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T03:00:00Z","heartRate":54,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T03:15:00Z","heartRate":52,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T03:30:00Z","heartRate":51,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T03:45:00Z","heartRate":53,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T04:00:00Z","heartRate":55,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T07:00:00Z","heartRate":62,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T07:15:00Z","heartRate":65,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T07:30:00Z","heartRate":68,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T07:45:00Z","heartRate":71,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T12:00:00Z","heartRate":74,"mode":0}
+{"_event":"record","type":"HeartRate","macAddress":"07:35:00:01:f7:26","timestamp":"2026-05-12T14:00:00Z","heartRate":78,"mode":0}
+{"_event":"close"}

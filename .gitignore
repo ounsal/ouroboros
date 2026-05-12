@@ -6,14 +6,16 @@ CLAUDE.md
 PLAN.md
 SESSIONS.md
 
-# Decompiled third-party SDK -- regenerate locally per DECOMPILING.md
-decompiled/
-cfr.jar
-classes.jar
-AndroidManifest.xml
-META-INF/
-res/
-R.txt
+# Decompiled third-party SDK -- regenerate locally per DECOMPILING.md.
+# Anchored with leading / so they only match at the repo root, not inside
+# the legitimate Android project tree under android/.
+/decompiled/
+/cfr.jar
+/classes.jar
+/AndroidManifest.xml
+/META-INF/
+/res/
+/R.txt
 
 # Reference docs / personal scratch
 Bluetooth Internals.html
