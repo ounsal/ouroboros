@@ -96,7 +96,8 @@ order.
 ### Slice 1 -- BLE parity on Android (HR only)
 
 **Pre-conditions:** Slice 0 done. Android Studio + AVD installed. The
-`BleSource` interface designed.
+`BleSource` interface designed (see `docs/BLE-INTERFACE.md`). REST
+sync contract drafted (see `docs/API.md`).
 
 **Locked decisions (2026-05-12):**
 - BLE library: **Kable** (Kotlin coroutines BLE) -- maps cleanly to the
