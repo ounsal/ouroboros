@@ -1,0 +1,2 @@
+bleak
+psycopg2-binary

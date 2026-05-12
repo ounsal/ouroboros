@@ -1,0 +1,48 @@
+# Secrets
+.env
+
+# Operational docs (kept local, not in repo)
+CLAUDE.md
+PLAN.md
+SESSIONS.md
+
+# Decompiled third-party SDK -- regenerate locally per DECOMPILING.md
+decompiled/
+cfr.jar
+classes.jar
+AndroidManifest.xml
+META-INF/
+res/
+R.txt
+
+# Reference docs / personal scratch
+Bluetooth Internals.html
+SDK Documentation - Yucheng Innovation.html
+SDK Documentation - Yucheng Innovation_files/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Runtime logs and sync transcripts (regeneratable; may reveal wear patterns)
+*.log
+logs/
+
+# Claude Code local state
+.claude/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
