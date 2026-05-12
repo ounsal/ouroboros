@@ -41,8 +41,10 @@ android {
     }
 }
 
-// Generate Room implementations in Kotlin so suspend-fun generics survive the
-// type erasure that breaks Room's Java codegen under KSP2 + Kotlin 2.2.
+// Canonical config for a Kotlin-only project: have Room emit Kotlin DAO
+// implementations rather than Java. Eliminates a class of interop friction
+// (suspend-fun erasure, nullable platform types) and is the direction Room
+// is moving toward as the default.
 ksp {
     arg("room.generateKotlin", "true")
 }
