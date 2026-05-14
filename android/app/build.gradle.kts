@@ -68,7 +68,13 @@ dependencies {
     implementation(libs.kotlinx.datetime)
     implementation(libs.kotlinx.serialization.json)
 
+    // Slice 4 / Slice 6: on-device LLM via Google AI Edge LiteRT-LM (.litertlm files)
+    implementation(libs.litertlm)
+    // Slice 4b: persistent prefs (paired ring MAC)
+    implementation(libs.androidx.datastore.preferences)
+
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)
