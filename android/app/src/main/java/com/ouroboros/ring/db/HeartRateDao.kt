@@ -24,4 +24,10 @@ interface HeartRateDao {
 
     @Query("SELECT COUNT(*) FROM heart_rate WHERE mac_address = :mac")
     suspend fun countForMac(mac: String): Int
+
+    @Query("SELECT * FROM heart_rate WHERE timestamp >= :since ORDER BY timestamp")
+    suspend fun since(since: Long): List<HeartRateEntity>
+
+    @Query("SELECT MAX(timestamp) FROM heart_rate")
+    suspend fun maxTimestamp(): Long?
 }

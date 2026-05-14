@@ -98,11 +98,10 @@ private class RecordedSession(
 
     override suspend fun pullHistory(type: HistoryType) {
         check(open) { "session for $mac is closed" }
-        val wanted = expectedClass(type)
         events.asSequence()
             .filterIsInstance<TraceEvent.Record>()
             .map { it.record }
-            .filter { it.macAddress == mac && wanted.isInstance(it) }
+            .filter { it.macAddress == mac && isWantedBy(type, it) }
             .forEach { channel.send(it) }
     }
 
@@ -112,12 +111,17 @@ private class RecordedSession(
         channel.close()
     }
 
-    private fun expectedClass(type: HistoryType) = when (type) {
-        HistoryType.HEART_RATE      -> SensorRecord.HeartRate::class
-        HistoryType.SLEEP           -> SensorRecord.SleepSummary::class
-        HistoryType.COMBINED        -> SensorRecord.CombinedHealth::class
-        HistoryType.BLOOD_PRESSURE  -> SensorRecord.BloodPressure::class
-        HistoryType.SPORT           -> SensorRecord.Sport::class
-        HistoryType.TEMPERATURE     -> SensorRecord.Temperature::class
+    /**
+     * Mirror the real BLE flow: a SLEEP pull yields both summaries AND their
+     * segments because [com.ouroboros.ring.ble.protocol.DataUnpack.parseSleep]
+     * returns a mixed list per block. The other types are 1:1.
+     */
+    private fun isWantedBy(type: HistoryType, rec: SensorRecord): Boolean = when (type) {
+        HistoryType.HEART_RATE     -> rec is SensorRecord.HeartRate
+        HistoryType.SLEEP          -> rec is SensorRecord.SleepSummary || rec is SensorRecord.SleepSegment
+        HistoryType.COMBINED       -> rec is SensorRecord.CombinedHealth
+        HistoryType.BLOOD_PRESSURE -> rec is SensorRecord.BloodPressure
+        HistoryType.SPORT          -> rec is SensorRecord.Sport
+        HistoryType.TEMPERATURE    -> rec is SensorRecord.Temperature
     }
 }

@@ -48,3 +48,13 @@ interface BleSession {
 enum class HistoryType {
     HEART_RATE, SLEEP, COMBINED, BLOOD_PRESSURE, SPORT, TEMPERATURE,
 }
+
+/**
+ * Advertisement-time view of a nearby ring. Returned by the pairing scan;
+ * the user picks one of these and we persist the MAC.
+ */
+data class DiscoveredRing(
+    val mac: String,
+    val name: String?,
+    val rssi: Int?,
+)
