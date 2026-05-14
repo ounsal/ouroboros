@@ -15,6 +15,30 @@
         android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
         android:maxSdkVersion="30" />
+    <!-- Pre-Android 12 requires ACCESS_FINE_LOCATION for BLE scan results. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="30" />
+
+    <!-- Anomaly-context notifications (Slice 5). Required at runtime on
+         Android 13+; granted at install on older versions. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Slice 6c voice journal: SpeechRecognizer needs RECORD_AUDIO. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Slice 5b continuous sync: foreground service holds a BLE
+         connection on a 5-min cadence. CONNECTED_DEVICE is the type the
+         OS uses to authorize ongoing peripheral I/O. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <!-- Some OEMs require this query so SpeechRecognizer can locate the
+         system recognition service when the app targets API 30+. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <uses-feature
         android:name="android.hardware.bluetooth_le"
@@ -40,6 +64,21 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Slice 5: receives chip-tap intents from anomaly notifications. -->
+        <receiver
+            android:name=".notif.ContextActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.ouroboros.ring.CONTEXT_TAG" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Slice 5b: continuous BLE sync foreground service. -->
+        <service
+            android:name=".sync.SyncService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
     </application>
 
 </manifest>

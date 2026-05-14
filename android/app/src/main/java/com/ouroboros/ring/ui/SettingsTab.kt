@@ -1,0 +1,321 @@
+package com.ouroboros.ring.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.ouroboros.ring.audio.SpeechOut
+import com.ouroboros.ring.ble.RecordedBleSource
+import com.ouroboros.ring.db.BaselineProfileEntity
+import com.ouroboros.ring.db.RingDatabase
+import com.ouroboros.ring.prefs.RingPreferences
+import com.ouroboros.ring.readout.GemmaInference
+import com.ouroboros.ring.readout.StatsCache
+import com.ouroboros.ring.sync.Phase
+import com.ouroboros.ring.sync.SyncStatus
+import com.ouroboros.ring.sync.SyncService
+import com.ouroboros.ring.sync.drainAll
+import kotlinx.coroutines.launch
+
+/**
+ * Settings tab gathers everything that doesn't belong on Today: the
+ * read-only profile, ring pairing, voice options, the honesty pages
+ * about hardware capabilities, and a collapsible debug section.
+ *
+ * Per [[product-brief]] every dev-leaking string lives here. Non-active
+ * users won't visit this tab often and that's fine.
+ */
+@Composable
+fun SettingsTab(
+    pairedMac: String,
+    pairedName: String?,
+    onUnpair: () -> Unit,
+    onOpenProfile: () -> Unit,
+) {
+    val context = LocalContext.current
+    val db = remember { RingDatabase.get(context) }
+    val prefs = remember { RingPreferences(context) }
+    val scope = rememberCoroutineScope()
+    val speakWarnings by prefs.speakWarnings.collectAsState(initial = false)
+    val syncSnapshot by SyncStatus.state.collectAsState()
+    var profile by remember { mutableStateOf<BaselineProfileEntity?>(null) }
+    var debugExpanded by remember { mutableStateOf(false) }
+    var trace by remember { mutableStateOf("traces/realistic.jsonl") }
+    var debugStatus by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        profile = db.baselineProfileDao().get()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Spacer(Modifier.height(16.dp))
+        Text("Settings", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+
+        // PROFILE -- compact summary, tap to drill down to the editor
+        ElevatedCard(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenProfile),
+        ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "About you",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text("Edit", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                }
+                Text(
+                    profileSummary(profile),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (profile == null || isProfileMostlyEmpty(profile)) {
+                    Text(
+                        "Tap to fill in what's missing -- by voice or by typing.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        }
+
+        // RING + SYNC
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Ring", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(pairedName ?: "Paired ring", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(pairedMac, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = onUnpair) { Text("Unpair", color = MaterialTheme.colorScheme.primary) }
+                }
+                Text(syncDetailLine(syncSnapshot), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedButton(
+                    onClick = { SyncService.tick(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = syncSnapshot.phase !is Phase.Syncing,
+                ) { Text(if (syncSnapshot.phase is Phase.Syncing) "Syncing..." else "Sync now") }
+            }
+        }
+
+        // VOICE
+        val ttsState by SpeechOut.state.collectAsState()
+        val ttsSpeaking by SpeechOut.speaking.collectAsState()
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Voice", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                Text(
+                    "Voice engine: ${ttsStateLabel(ttsState)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (ttsState is SpeechOut.State.Failed) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = { SpeechOut.speak("Hello. Can you hear me?") },
+                    enabled = ttsState is SpeechOut.State.Ready,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (ttsSpeaking) "Speaking..." else "Test voice") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Read warnings out loud", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "When the ring spots something different, the agent will speak it aloud.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = speakWarnings,
+                        onCheckedChange = { scope.launch { prefs.setSpeakWarnings(it) } },
+                    )
+                }
+            }
+        }
+
+        // ABOUT -- the honesty pages, inline
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("What this ring measures", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                AboutLine("Heart rate", "Continuous and resting, from a green-LED PPG sensor on the inside of the ring.")
+                AboutLine("Heart rate variability", "Beat-to-beat timing -- a rough proxy for how recovered or stressed your body is.")
+                AboutLine("Blood oxygen (SpO2)", "Red and infrared LEDs estimate oxygen saturation. Best taken at rest.")
+                AboutLine("Movement", "An accelerometer tracks steps and infers when you're sleeping, walking, or still.")
+                AboutLine("Skin temperature", "On the R11 only. Useful as a delta from your own baseline, not as a fever check.")
+
+                Spacer(Modifier.height(4.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Spacer(Modifier.height(4.dp))
+
+                Text("What it doesn't measure (and why)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                AboutLine("Blood pressure", "There's no cuff. Any ring app that shows BP is guessing or making it up.")
+                AboutLine("Blood sugar / glucose", "Requires a blood sample or an interstitial sensor. A ring physically can't measure this.")
+                AboutLine("Body composition", "Bioimpedance from a single finger isn't body fat. It's marketing.")
+                AboutLine("Uric acid, lipids, cholesterol", "Need a blood test. The ring can't see them.")
+
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "If you see another app showing these from this same ring hardware, the numbers are firmware fiction. We don't store or display them.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        // DEBUG -- collapsed by default
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Diagnostics",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { debugExpanded = !debugExpanded }) {
+                        Text(if (debugExpanded) "Hide" else "Show")
+                    }
+                }
+                if (debugExpanded) {
+                    val modelLabel = GemmaInference.loadedLabel()
+                        ?: if (GemmaInference.isAnyAvailable(context)) "ready, not loaded" else "not on disk"
+                    Text("Model: $modelLabel", style = MaterialTheme.typography.bodySmall)
+                    val modelDir = GemmaInference.modelFile(context).parentFile?.absolutePath ?: ""
+                    Text(
+                        "Model files belong in: $modelDir/",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "Preferred: ${GemmaInference.MODEL_E4B_NAME}\nSmaller: ${GemmaInference.MODEL_E2B_NAME}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Spacer(Modifier.height(4.dp))
+                    Text("Replay a recorded BLE trace:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedTextField(
+                        value = trace,
+                        onValueChange = { trace = it },
+                        label = { Text("Asset path") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                debugStatus = "Replaying $trace ..."
+                                runCatching {
+                                    val source = RecordedBleSource(context, trace)
+                                    val firstMac = source.scan().firstOrNull() ?: error("trace has no MAC")
+                                    drainAll(scope, db, source.connect(firstMac))
+                                }
+                                    .onSuccess { ins ->
+                                        StatsCache.invalidate()
+                                        SyncStatus.synced(ins.totalNew)
+                                        debugStatus = "Replayed: ${ins.summary()}"
+                                    }
+                                    .onFailure { debugStatus = "Replay failed: ${it.message}" }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Replay trace") }
+                    if (debugStatus.isNotEmpty()) {
+                        Text(debugStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+private fun profileSummary(p: BaselineProfileEntity?): String {
+    if (p == null) return "Nothing recorded yet."
+    val parts = mutableListOf<String>()
+    p.age?.let { parts += "${it}y" }
+    p.sex?.let { parts += it }
+    p.height_cm?.let { parts += "${it} cm" }
+    p.weight_kg?.let { parts += "%.0f kg".format(it) }
+    val basics = parts.joinToString(" - ").ifBlank { "Basics not recorded yet." }
+    val notes = listOf(p.conditions, p.goals).filter { !it.isNullOrBlank() }
+    return if (notes.isEmpty()) basics else "$basics\n\n${notes.first()!!.take(200)}"
+}
+
+private fun isProfileMostlyEmpty(p: BaselineProfileEntity?): Boolean {
+    if (p == null) return true
+    val filled = listOfNotNull(p.age, p.height_cm, p.weight_kg).size
+    return filled < 2
+}
+
+private fun ttsStateLabel(s: SpeechOut.State): String = when (s) {
+    SpeechOut.State.Idle -> "not started"
+    SpeechOut.State.Initializing -> "warming up..."
+    SpeechOut.State.Ready -> "ready"
+    is SpeechOut.State.Failed -> s.message
+}
+
+@Composable
+private fun AboutLine(title: String, body: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+private fun syncDetailLine(s: com.ouroboros.ring.sync.SyncSnapshot): String {
+    val ago = s.lastSuccessMs?.let { agoLong(System.currentTimeMillis() - it) }
+    return when (s.phase) {
+        Phase.Idle -> ago?.let { "Last successful sync $it" } ?: "Waiting for first sync."
+        Phase.Syncing -> "Syncing now..."
+        is Phase.Ok -> "Last sync ${ago ?: "just now"}."
+        is Phase.Failed -> "Last attempt failed. Retrying. ${ago?.let { "Last good $it" } ?: ""}"
+    }
+}
+
+private fun agoLong(millis: Long): String {
+    val s = millis / 1000
+    return when {
+        s < 60 -> "less than a minute ago"
+        s < 3600 -> "${s / 60} minutes ago"
+        s < 86400 -> "${s / 3600} hours ago"
+        else -> "${s / 86400} days ago"
+    }
+}

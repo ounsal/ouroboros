@@ -4,124 +4,179 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import com.ouroboros.ring.ble.BleSource
-import com.ouroboros.ring.ble.HistoryType
-import com.ouroboros.ring.ble.RecordedBleSource
-import com.ouroboros.ring.ble.SensorRecord
-import com.ouroboros.ring.db.HeartRateEntity
-import com.ouroboros.ring.db.RingDatabase
+import com.ouroboros.ring.audio.SpeechOut
+import com.ouroboros.ring.journal.JournalScreen
+import com.ouroboros.ring.journal.OnboardingScreen
+import com.ouroboros.ring.prefs.RingPreferences
+import com.ouroboros.ring.readout.GemmaInference
+import com.ouroboros.ring.sync.SyncService
+import com.ouroboros.ring.ui.AppTab
+import com.ouroboros.ring.ui.PairingScreen
+import com.ouroboros.ring.ui.PatternsTab
+import com.ouroboros.ring.ui.ProfileScreen
+import com.ouroboros.ring.ui.SettingsTab
+import com.ouroboros.ring.ui.TabIcon
+import com.ouroboros.ring.ui.TalkTab
+import com.ouroboros.ring.ui.TodayTab
 import com.ouroboros.ring.ui.theme.OuroborosTheme
+import com.ouroboros.ring.wellbeing.ExerciseScreen
+import com.ouroboros.ring.wellbeing.ExerciseScript
 import kotlinx.coroutines.launch
 
-/**
- * Slice 1 minimal UI: a "Sync from trace" button that pulls heart_rate
- * records from a [RecordedBleSource], persists them to Room, and shows the
- * latest reading + count.
- *
- * The real-ring path (RealBleSource + Kable) lands next; this screen wires
- * the recorded path end-to-end first.
- */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Eager TTS init so the first Speak tap is instant. Engine lives
+        // for process lifetime; shutdown only on Activity destroy.
+        SpeechOut.init(applicationContext)
         setContent {
             OuroborosTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
-                    LastReadingScreen(modifier = Modifier.padding(padding))
-                }
+                AppRoot()
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) SpeechOut.shutdown()
+        super.onDestroy()
+    }
+}
+
+/**
+ * Routing root.
+ *
+ * Order of gates:
+ *   1. Active full-screen overlays (exercise, voice journal) -- always win.
+ *   2. Onboarding -- first launch only.
+ *   3. Pairing -- if no MAC stored.
+ *   4. Main scaffold with bottom NavigationBar (Today / Talk / Patterns / Settings).
+ *
+ * The continuous SyncService starts on first composition once we have a
+ * paired ring. Eager Gemma model load also kicks here so the readout is
+ * warm by the time the user looks for it.
+ */
+@Composable
+fun AppRoot() {
+    val context = LocalContext.current
+    val prefs = remember { RingPreferences(context) }
+    val scope = rememberCoroutineScope()
+    val pairedMac by prefs.pairedMac.collectAsState(initial = null)
+    val pairedName by prefs.pairedName.collectAsState(initial = null)
+    val onboarded by prefs.onboarded.collectAsState(initial = false)
+
+    // Tiny gate so the pairing/onboarding screens don't flash for returning
+    // users while DataStore is loading on first composition.
+    var loaded by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { kotlinx.coroutines.delay(80); loaded = true }
+    if (!loaded) return
+
+    var activeExercise by remember { mutableStateOf<ExerciseScript?>(null) }
+    var activeJournal by remember { mutableStateOf(false) }
+    var activeProfile by remember { mutableStateOf(false) }
+    val current = activeExercise
+
+    // Start the continuous sync service as soon as a ring is paired.
+    LaunchedEffect(pairedMac) {
+        if (pairedMac != null) SyncService.start(context)
+    }
+    // Eager-load Gemma in the background so first readout tap is near-instant.
+    LaunchedEffect(Unit) {
+        if (GemmaInference.isAnyAvailable(context)) {
+            runCatching { GemmaInference.get(context) }
+        }
+    }
+
+    val mac = pairedMac
+    when {
+        current != null -> ExerciseScreen(script = current, onExit = { activeExercise = null })
+        activeJournal -> JournalScreen(onExit = { activeJournal = false })
+        activeProfile -> ProfileScreen(onExit = { activeProfile = false })
+        !onboarded -> OnboardingScreen(onComplete = { scope.launch { prefs.setOnboarded(true) } })
+        mac == null -> Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
+            PairingScreen(
+                modifier = Modifier.padding(padding),
+                onPair = { newMac, newName -> scope.launch { prefs.setPaired(newMac, newName) } },
+            )
+        }
+        else -> MainScaffold(
+            pairedMac = mac,
+            pairedName = pairedName,
+            onUnpair = { scope.launch { prefs.clearPaired() } },
+            onStartExercise = { activeExercise = it },
+            onStartJournal = { activeJournal = true },
+            onOpenProfile = { activeProfile = true },
+        )
     }
 }
 
 @Composable
-fun LastReadingScreen(modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-    val db = remember { RingDatabase.get(context) }
-    val scope = rememberCoroutineScope()
-    val source: BleSource = remember { RecordedBleSource(context) }
+private fun MainScaffold(
+    pairedMac: String,
+    pairedName: String?,
+    onUnpair: () -> Unit,
+    onStartExercise: (ExerciseScript) -> Unit,
+    onStartJournal: () -> Unit,
+    onOpenProfile: () -> Unit,
+) {
+    var selectedTab by remember { mutableStateOf(AppTab.Today) }
 
-    val latest by db.heartRateDao().observeLatest().collectAsState(initial = null)
-    var status by remember { mutableStateOf("Idle.") }
-    var count by remember { mutableIntStateOf(0) }
-
-    LaunchedEffect(Unit) {
-        count = db.heartRateDao().count()
-    }
-
-    Column(
-        modifier = modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        horizontalAlignment = Alignment.Start,
-    ) {
-        Text("Ouroboros", style = MaterialTheme.typography.headlineMedium)
-        Text("Slice 1 -- recorded BLE source", style = MaterialTheme.typography.bodyMedium)
-
-        Text(
-            text = latest?.let {
-                "Latest HR: ${it.heart_rate} bpm at ts=${it.timestamp} (mac=${it.mac_address})"
-            } ?: "No readings yet.",
-            style = MaterialTheme.typography.titleMedium,
-        )
-        Text("Rows in DB: $count", style = MaterialTheme.typography.bodyMedium)
-        Text("Status: $status", style = MaterialTheme.typography.bodyMedium)
-
-        Button(onClick = {
-            scope.launch {
-                status = "Connecting..."
-                val mac = source.scan().firstOrNull()
-                if (mac == null) {
-                    status = "No MAC in trace."
-                    return@launch
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        bottomBar = {
+            NavigationBar {
+                AppTab.values().forEach { tab ->
+                    val selected = tab == selectedTab
+                    NavigationBarItem(
+                        selected = selected,
+                        onClick = { selectedTab = tab },
+                        icon = { TabIcon(tab, selected) },
+                        label = { Text(tab.label) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.primary,
+                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ),
+                    )
                 }
-                val session = source.connect(mac)
-                val rows = mutableListOf<HeartRateEntity>()
-                val job = scope.launch {
-                    session.records().collect { rec ->
-                        if (rec is SensorRecord.HeartRate) {
-                            rows.add(
-                                HeartRateEntity(
-                                    mac_address = rec.macAddress,
-                                    timestamp = rec.timestamp.toEpochMilliseconds(),
-                                    heart_rate = rec.heartRate,
-                                    mode = rec.mode,
-                                )
-                            )
-                        }
-                    }
-                }
-                session.pullHistory(HistoryType.HEART_RATE)
-                session.close()
-                job.join()   // wait for the consumer to drain the channel
-
-                val inserted = db.heartRateDao().insertAll(rows)
-                count = db.heartRateDao().count()
-                status = "Pulled ${rows.size} rows; inserted ${inserted.count { it != -1L }} new."
             }
-        }) {
-            Text("Sync from recorded trace")
+        },
+    ) { padding ->
+        androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+            when (selectedTab) {
+                AppTab.Today -> TodayTab(
+                    onStartJournal = onStartJournal,
+                    onStartExercise = onStartExercise,
+                )
+                AppTab.Talk -> TalkTab(onStartJournal = onStartJournal)
+                AppTab.Patterns -> PatternsTab()
+                AppTab.Settings -> SettingsTab(
+                    pairedMac = pairedMac,
+                    pairedName = pairedName,
+                    onUnpair = onUnpair,
+                    onOpenProfile = onOpenProfile,
+                )
+            }
         }
     }
 }
