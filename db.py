@@ -25,9 +25,9 @@ def _load_env_file(path: Path) -> None:
 _load_env_file(Path(__file__).parent / ".env")
 
 DB_CONFIG = {
-    "host": os.environ.get("RING_DB_HOST", "100.108.175.102"),
+    "host": os.environ.get("RING_DB_HOST", "localhost"),
     "port": int(os.environ.get("RING_DB_PORT", "5432")),
-    "dbname": os.environ.get("RING_DB_NAME", "my_app_db"),
-    "user": os.environ.get("RING_DB_USER", "my_app_user"),
+    "dbname": os.environ.get("RING_DB_NAME", "ring_db"),
+    "user": os.environ.get("RING_DB_USER", "ring_user"),
     "password": os.environ["RING_DB_PASSWORD"],
 }
