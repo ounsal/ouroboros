@@ -23,6 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.ouroboros.ring.audio.SpeechOut
+import com.ouroboros.ring.demo.DemoSeed
 import com.ouroboros.ring.journal.JournalScreen
 import com.ouroboros.ring.journal.OnboardingScreen
 import com.ouroboros.ring.prefs.RingPreferences
@@ -95,8 +96,13 @@ fun AppRoot() {
     val current = activeExercise
 
     // Start the continuous sync service as soon as a ring is paired.
+    // Skip for the demo MAC -- the synthetic ring has nothing to sync,
+    // and on Android 16 a connected-device FGS without BLUETOOTH_CONNECT
+    // runtime-granted will crash with SecurityException.
     LaunchedEffect(pairedMac) {
-        if (pairedMac != null) SyncService.start(context)
+        if (pairedMac != null && pairedMac != DemoSeed.DEMO_MAC) {
+            SyncService.start(context)
+        }
     }
     // Eager-load Gemma in the background so first readout tap is near-instant.
     LaunchedEffect(Unit) {

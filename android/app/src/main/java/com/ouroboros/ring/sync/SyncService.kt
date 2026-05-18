@@ -46,16 +46,35 @@ class SyncService : Service() {
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var loop: Job? = null
+    private var disabled = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
-        startForegroundCompat(buildNotification("Watching your ring quietly"))
+        // On Android 16 the connectedDevice FGS type requires BLUETOOTH_CONNECT
+        // (or one of the other listed perms) to be runtime-granted. If the user
+        // hasn't gone through the pairing screen's BLE permission flow yet --
+        // including the demo path -- this throws. Catch it and bail safely so
+        // we don't crash the host app and don't get stuck in a STICKY restart
+        // loop. The service will start cleanly once perms are granted later.
+        try {
+            startForegroundCompat(buildNotification(IDLE_TEXT_DEFAULT))
+        } catch (e: SecurityException) {
+            disabled = true
+            stopSelf()
+        } catch (e: IllegalStateException) {
+            disabled = true
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (disabled) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 stopSelf()
@@ -90,18 +109,24 @@ class SyncService : Service() {
         val prefs = RingPreferences(this)
         val mac = prefs.pairedMac.first()
         if (mac == null) {
-            updateNotification("Pair your ring to start.")
+            updateNotification(IDLE_TEXT_NO_RING)
             SyncStatus.failed("no paired ring")
             return false
         }
+        val wasErrorState = SyncStatus.state.value.consecutiveFailures > 0
         SyncStatus.beganSync()
-        updateNotification("Catching up...")
+        // Deliberately no per-sync "Catching up..." update -- the foreground
+        // notification is required by Android but the user gets no value
+        // from watching it churn every 5 minutes.
         val result = runSync(this, mac)
         return if (result.isSuccess) {
             val counts = result.getOrThrow()
             StatsCache.invalidate()
             SyncStatus.synced(counts.totalNew)
-            updateNotification("Last check: just now")
+            // Only touch the notification text if we're recovering from a
+            // visible error state -- silent success leaves the static
+            // "watching quietly" line alone.
+            if (wasErrorState) updateNotification(IDLE_TEXT_DEFAULT)
             // Fire any new anomalies so the user gets contextual nudges.
             // Continues the Slice 5a chip-context loop on the continuous path.
             runCatching {
@@ -112,8 +137,38 @@ class SyncService : Service() {
         } else {
             val msg = result.exceptionOrNull()?.message?.take(60) ?: "unknown"
             SyncStatus.failed(msg)
-            updateNotification("Couldn't reach the ring -- I'll keep trying.")
+            // Only escalate the notification text once persistent failure
+            // is real -- a single missed sync stays silent.
+            if (SyncStatus.state.value.consecutiveFailures >= 3) {
+                updateNotification(failureLine(SyncStatus.state.value))
+            }
             false
+        }
+    }
+
+    /**
+     * Escalating, persistent error text. The foreground notification stays
+     * pinned so a long-running disconnect stays visible -- transient blips
+     * read gentle ("...keep trying"), but if the ring is unreachable for
+     * 30min+ the user should see that something needs attention.
+     */
+    private fun failureLine(s: SyncSnapshot): String {
+        val sinceOk = s.lastSuccessMs?.let { System.currentTimeMillis() - it }
+        val agoWord = sinceOk?.let { agoPhrase(it) }
+        return when {
+            s.consecutiveFailures <= 2 -> "Couldn't reach the ring -- I'll keep trying."
+            s.consecutiveFailures <= 5 -> "Still trying to reach the ring. Is it nearby?"
+            agoWord != null -> "Ring unreachable for $agoWord -- check Bluetooth and that it's worn."
+            else -> "Ring unreachable for a while -- check Bluetooth and that it's worn."
+        }
+    }
+
+    private fun agoPhrase(ms: Long): String {
+        val s = ms / 1000
+        return when {
+            s < 3600 -> "${s / 60}m"
+            s < 86400 -> "${s / 3600}h"
+            else -> "${s / 86400}d"
         }
     }
 
@@ -175,6 +230,13 @@ class SyncService : Service() {
         const val ACTION_TICK = "com.ouroboros.ring.SYNC_TICK"
 
         const val BASELINE_INTERVAL_MS = 5L * 60_000     // 5 min
+
+        // Notification text constants. These are the only two strings the
+        // user normally sees in the persistent foreground notification --
+        // everything else (catching up, last-check, single-failure) was
+        // pulled out as user-facing churn with no value.
+        const val IDLE_TEXT_DEFAULT = "Watching your ring quietly"
+        const val IDLE_TEXT_NO_RING = "Pair your ring to start."
         // Backoff ladder when consecutive sync attempts fail.
         val BACKOFF_MS = longArrayOf(60_000, 120_000, 300_000, 900_000)  // 1m, 2m, 5m, 15m
 

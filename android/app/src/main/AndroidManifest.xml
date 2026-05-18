@@ -33,11 +33,19 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
 
     <!-- Some OEMs require this query so SpeechRecognizer can locate the
-         system recognition service when the app targets API 30+. -->
+         system recognition service when the app targets API 30+. The TTS
+         intent + explicit Samsung/Google engine packages let SpeechOut
+         enumerate installed TTS engines on Android 11+ where the default
+         package-visibility rules hide them. -->
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <package android:name="com.samsung.SMT" />
+        <package android:name="com.google.android.tts" />
     </queries>
 
     <uses-feature

@@ -39,19 +39,40 @@ object SpeechOut {
 
     private const val TAG = "Ouroboros.tts"
 
+    /**
+     * Engine packages we'll try in order. Pinning to a specific engine
+     * sidesteps the per-Android-user `tts_default_synth` setting, which
+     * doesn't transfer between profiles on Samsung devices -- the app may
+     * land in a secondary user (uid 95xxxxx) where the user-0 default is
+     * meaningless.
+     */
+    private val ENGINE_CANDIDATES = listOf(
+        "com.samsung.SMT",          // Samsung text-to-speech (pre-installed on Galaxy)
+        "com.google.android.tts",   // Speech Services by Google
+    )
+
+    private fun installedEngine(context: Context): String? {
+        val pm = context.packageManager
+        return ENGINE_CANDIDATES.firstOrNull { pkg ->
+            runCatching { pm.getApplicationInfo(pkg, 0).enabled }.getOrDefault(false)
+        }
+    }
+
     fun init(context: Context) {
         val current = _state.value
         if (current is State.Ready || current is State.Initializing) return
         _state.value = State.Initializing
         val app = context.applicationContext
         android.util.Log.i(TAG, "init() requested")
+        val pinnedEngine = installedEngine(app)
+        android.util.Log.i(TAG, "pinned engine: ${pinnedEngine ?: "(default)"}")
         // Build the engine first, store the reference, THEN install the
         // init listener via constructor. The constructor returns before the
         // callback fires (it's queued on the main looper), so by the time
         // the listener runs, [tts] is already assigned. The closure also
         // closes over a local fallback in case Samsung surprises us.
         lateinit var engineRef: TextToSpeech
-        engineRef = TextToSpeech(app) { status ->
+        val listener = TextToSpeech.OnInitListener { status ->
             android.util.Log.i(TAG, "init callback status=$status")
             if (status == TextToSpeech.SUCCESS) {
                 val t = tts ?: engineRef
@@ -89,9 +110,14 @@ object SpeechOut {
                 _state.value = State.Ready
             } else {
                 _state.value = State.Failed(
-                    "TTS init failed (status=$status). Install a TTS engine in Android settings.",
+                    "TTS init failed (status=$status). Open Settings -> General management -> Text-to-speech and pick an engine.",
                 )
             }
+        }
+        engineRef = if (pinnedEngine != null) {
+            TextToSpeech(app, listener, pinnedEngine)
+        } else {
+            TextToSpeech(app, listener)
         }
         tts = engineRef
     }

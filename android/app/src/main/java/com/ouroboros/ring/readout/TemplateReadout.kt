@@ -25,7 +25,13 @@ fun templateReadout(s: MorningStats): String {
                 else -> "around ${-deltaMin} minutes less than usual"
             }
         } ?: "(not enough nights tracked to compare yet)"
-        sb.append("You slept $total last night -- $cmp. ")
+        val score = sleepScore(last)
+        if (score != null) {
+            sb.append("Sleep last night: ${score.total}/100 -- ${score.label.lowercase()}. ")
+            sb.append("You slept $total, $cmp. ")
+        } else {
+            sb.append("You slept $total last night -- $cmp. ")
+        }
         if (last.wakeCount > 0) {
             sb.append("You woke ${last.wakeCount} time${if (last.wakeCount == 1) "" else "s"}. ")
         }
@@ -108,13 +114,14 @@ fun buildPrompt(s: MorningStats): String {
 
     sb.append("--- EXAMPLE ---\n")
     sb.append("FACTS\n")
+    sb.append("- Sleep score last night: 87 out of 100 (solid).\n")
     sb.append("- Last night: slept 6h 30m total (deep 90m, light 230m, REM 70m).\n")
     sb.append("- Sleep length: 6h 30m -- about 20 minutes longer than usual.\n")
     sb.append("- Deep sleep: 90m -- about 15 minutes more than usual.\n")
     sb.append("- Resting heart rate now: 54 bpm. About 4 LOWER than usual (58).\n")
     sb.append("- Blood oxygen: 97%. Normal.\n\n")
     sb.append("READOUT\n")
-    sb.append("Good night last night -- you slept around 6 and a half hours, about 20 minutes longer than usual, with a bit more deep sleep too. Your heart rate this morning is a touch lower than your usual, which often comes after a restful night. Blood oxygen looks normal. Nothing here looks off today.\n\n")
+    sb.append("Solid night -- your sleep scored 87 out of 100. You slept around 6 and a half hours, about 20 minutes longer than usual, with a bit more deep sleep too. Your heart rate this morning is a touch lower than your usual, which often comes after a restful night. Blood oxygen looks normal. Nothing else looks off today.\n\n")
     sb.append("--- ACTUAL DATA ---\n")
 
     sb.append("FACTS\n")
@@ -127,6 +134,9 @@ fun buildPrompt(s: MorningStats): String {
     if (sleep != null) {
         val total = sleep.totalSec
         val deep = sleep.deepSec; val light = sleep.lightSec; val rem = sleep.remSec
+        sleepScore(sleep)?.let { sc ->
+            sb.append("- Sleep score last night: ${sc.total} out of 100 (${sc.label.lowercase()}).\n")
+        }
         sb.append("- Last night: slept ${formatHm(total)} total (deep ${deep/60}m, light ${light/60}m, REM ${rem/60}m).\n")
         if (sleepBase != null) {
             sb.append("- Sleep duration vs baseline: ${compare(total, sleepBase.avgTotalSec, "min", { it/60 }, " (${formatHm(sleepBase.avgTotalSec)} 7-night average)")}\n")

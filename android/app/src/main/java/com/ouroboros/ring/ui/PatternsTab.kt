@@ -33,6 +33,8 @@ import com.ouroboros.ring.db.ContextEntryEntity
 import com.ouroboros.ring.db.RingDatabase
 import com.ouroboros.ring.db.SleepSummaryEntity
 import com.ouroboros.ring.db.WellbeingSessionEntity
+import com.ouroboros.ring.readout.SleepSnapshot
+import com.ouroboros.ring.readout.sleepScore
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -183,28 +185,52 @@ private fun SleepRow(s: SleepSummaryEntity) {
     val total = s.deep_sleep_sec + s.light_sleep_sec + s.rem_sleep_sec
     val hours = total / 3600f
     val widthFraction = (hours / 9f).coerceIn(0.04f, 1f)
+    val snap = SleepSnapshot(
+        startEpochMs = s.start_time,
+        endEpochMs = s.end_time,
+        deepSec = s.deep_sleep_sec,
+        lightSec = s.light_sleep_sec,
+        remSec = s.rem_sleep_sec,
+        wakeSec = s.wake_duration_sec,
+        wakeCount = s.wake_count,
+    )
+    val score = sleepScore(snap)
+    val barColor = when {
+        score == null -> MaterialTheme.colorScheme.surfaceVariant
+        score.total >= 85 -> MaterialTheme.colorScheme.primary
+        score.total >= 70 -> MaterialTheme.colorScheme.tertiary
+        score.total >= 50 -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.error
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             formatDate(s.start_time),
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.width(96.dp),
         )
-        // Soft bar against a flexible track. The bar fills `widthFraction`
-        // of the available row width; the rest is empty space so the right
-        // edge of every bar aligns to the same end-of-track point.
+        // Soft bar against a flexible track, color tinted by score quality
+        // so the eye picks out rough vs solid nights at a glance.
         Box(modifier = Modifier.weight(1f).height(10.dp).padding(end = 12.dp)) {
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(widthFraction)
-                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(5.dp)),
+                    .background(barColor, RoundedCornerShape(5.dp)),
             )
         }
-        Text(
-            "${hours.toInt()}h ${(total % 3600) / 60}m",
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-        )
+        Column(horizontalAlignment = Alignment.End) {
+            Text(
+                score?.let { "${it.total}" } ?: "-",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = barColor,
+            )
+            Text(
+                "${hours.toInt()}h ${(total % 3600) / 60}m",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

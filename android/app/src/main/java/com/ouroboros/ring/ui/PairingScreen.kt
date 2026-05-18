@@ -23,6 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import com.ouroboros.ring.ble.DiscoveredRing
 import com.ouroboros.ring.ble.RealBleSource
 import com.ouroboros.ring.ble.rememberBlePermissionState
+import com.ouroboros.ring.demo.DemoSeed
 import kotlinx.coroutines.launch
 
 /**
@@ -69,6 +71,7 @@ fun PairingScreen(
     var found by remember { mutableStateOf<List<DiscoveredRing>>(emptyList()) }
     var status by remember { mutableStateOf("Tap Scan to look for nearby rings.") }
     var manualMac by remember { mutableStateOf("") }
+    var seeding by remember { mutableStateOf(false) }
 
     suspend fun doScan() {
         scanning = true
@@ -161,6 +164,30 @@ fun PairingScreen(
                     onClick = { onPair(manualMac, null) },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Pair this MAC") }
+            }
+        }
+
+        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Don't have a ring?", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Try the app with a sample two-week history. Nothing leaves your phone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    enabled = !seeding,
+                    onClick = {
+                        seeding = true
+                        scope.launch {
+                            runCatching { DemoSeed.seed(context) }
+                                .onFailure { status = "Demo seed failed: ${it.message}" }
+                                .onSuccess { onPair(DemoSeed.DEMO_MAC, DemoSeed.DEMO_NAME) }
+                            seeding = false
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (seeding) "Loading demo..." else "Try with demo data") }
             }
         }
     }

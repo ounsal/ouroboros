@@ -68,6 +68,9 @@ interface SportDao {
     @Query("SELECT * FROM sport WHERE start_time >= :since ORDER BY start_time")
     suspend fun since(since: Long): List<SportEntity>
 
+    @Query("SELECT IFNULL(SUM(steps), 0) FROM sport WHERE start_time >= :since")
+    fun observeStepsSince(since: Long): Flow<Int>
+
     @Query("SELECT COUNT(*) FROM sport")
     suspend fun count(): Int
 }
@@ -172,4 +175,16 @@ interface ContextEntryDao {
 
     @Query("SELECT COUNT(*) FROM context_journal")
     suspend fun count(): Int
+}
+
+@Dao
+interface AnomalyFiredDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(row: AnomalyFiredEntity): Long
+
+    @Query("SELECT EXISTS(SELECT 1 FROM anomaly_fired WHERE day_bucket = :day AND metric = :metric)")
+    suspend fun firedOnDay(day: Long, metric: String): Boolean
+
+    @Query("DELETE FROM anomaly_fired WHERE day_bucket < :before")
+    suspend fun pruneOlderThan(before: Long): Int
 }

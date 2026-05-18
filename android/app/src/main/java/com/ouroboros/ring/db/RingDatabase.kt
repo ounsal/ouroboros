@@ -21,8 +21,9 @@ import androidx.room.RoomDatabase
         FoodLogEntity::class,
         LabResultEntity::class,
         BaselineProfileEntity::class,
+        AnomalyFiredEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class RingDatabase : RoomDatabase() {
@@ -40,6 +41,7 @@ abstract class RingDatabase : RoomDatabase() {
     abstract fun foodLogDao(): FoodLogDao
     abstract fun labResultDao(): LabResultDao
     abstract fun baselineProfileDao(): BaselineProfileDao
+    abstract fun anomalyFiredDao(): AnomalyFiredDao
 
     companion object {
         @Volatile private var instance: RingDatabase? = null

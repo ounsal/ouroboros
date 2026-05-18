@@ -43,4 +43,9 @@ class RingPreferences(private val context: Context) {
     suspend fun setOnboarded(done: Boolean) {
         context.dataStore.edit { it[onboardedKey] = done }
     }
+
+    /** Wipes every key in the DataStore. Used by Diagnostics -> Start over. */
+    suspend fun clearAll() {
+        context.dataStore.edit { it.clear() }
+    }
 }

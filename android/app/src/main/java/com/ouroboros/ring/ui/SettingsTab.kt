@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -71,6 +72,8 @@ fun SettingsTab(
     var debugExpanded by remember { mutableStateOf(false) }
     var trace by remember { mutableStateOf("traces/realistic.jsonl") }
     var debugStatus by remember { mutableStateOf("") }
+    var confirmStartOver by remember { mutableStateOf(false) }
+    var startingOver by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         profile = db.baselineProfileDao().get()
@@ -259,11 +262,60 @@ fun SettingsTab(
                     if (debugStatus.isNotEmpty()) {
                         Text(debugStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Spacer(Modifier.height(4.dp))
+
+                    Text(
+                        "Wipes the local database and your pairing/onboarding state. " +
+                            "Keeps the on-device model files and the system voice engine in place.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = { confirmStartOver = true },
+                        enabled = !startingOver,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (startingOver) "Starting over..." else "Start over (keep models)") }
                 }
             }
         }
 
         Spacer(Modifier.height(8.dp))
+    }
+
+    if (confirmStartOver) {
+        AlertDialog(
+            onDismissRequest = { confirmStartOver = false },
+            title = { Text("Start over?") },
+            text = {
+                Text(
+                    "This deletes the local database (heart rate, sleep, voice journal, " +
+                        "everything Alex Kim's demo seeded) and un-pairs the ring. " +
+                        "The Gemma model file stays. The phone's voice engine stays. " +
+                        "You'll land back at the pairing screen.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStartOver = false
+                    startingOver = true
+                    scope.launch {
+                        runCatching {
+                            db.clearAllTables()
+                            prefs.clearAll()
+                            StatsCache.invalidate()
+                            SyncService.stop(context)
+                        }
+                        startingOver = false
+                    }
+                }) { Text("Start over") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStartOver = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 

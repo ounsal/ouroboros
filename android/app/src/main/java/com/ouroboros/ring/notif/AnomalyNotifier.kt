@@ -44,10 +44,10 @@ object AnomalyNotifier {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "Anomaly context",
+                    "Things worth noticing",
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ).apply {
-                    description = "Asks for context when a metric deviates from your baseline."
+                    description = "Soft nudges when something about your body looks different than usual."
                 },
             )
         }
@@ -70,11 +70,12 @@ object AnomalyNotifier {
 
         val notifId = (anomaly.metric + anomalyAt).hashCode() and 0x7FFF_FFFF
 
+        val body = humanReason(anomaly)
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_ouroboros)
-            .setContentTitle("${anomaly.metric} is ${anomaly.direction} baseline")
-            .setContentText(humanReason(anomaly))
-            .setStyle(NotificationCompat.BigTextStyle().bigText(humanReason(anomaly) + "\n\nWhat was different? Tap to log."))
+            .setContentTitle(friendlyTitle(anomaly))
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body + "\n\nAnything different about today? Tap to note."))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
 
@@ -101,15 +102,33 @@ object AnomalyNotifier {
     }
 
     /**
-     * Sentence form of an anomaly. Public so the TTS path can speak the
-     * exact same wording the user sees in the notification body.
+     * Sentence form of an anomaly in plain language. Public so the TTS
+     * path can speak the exact same wording the user sees in the body.
+     * Per [[product-brief]]: no baseline/median/HRV jargon; talk like a
+     * companion, not a clinical readout.
      */
     fun humanReason(a: Anomaly): String {
+        val name = friendlyMetric(a.metric)
         val mag = when (a.severity) {
-            "extreme" -> "well"
-            "notable" -> "notably"
-            else -> "slightly"
+            "extreme" -> "quite a bit"
+            "notable" -> "a bit"
+            else -> "a touch"
         }
-        return "${a.metric} reading ${a.value.toInt()} is $mag ${a.direction} your weekly baseline (${a.baselineMedian.toInt()})."
+        val dir = if (a.direction == "above") "higher" else "lower"
+        return "Your $name today is $mag $dir than usual."
+    }
+
+    private fun friendlyTitle(a: Anomaly): String {
+        val name = friendlyMetric(a.metric)
+        val dir = if (a.direction == "above") "higher" else "lower"
+        return "Your $name is $dir than usual"
+    }
+
+    private fun friendlyMetric(metric: String): String = when (metric) {
+        "Resting HR" -> "heart rate"
+        "HRV" -> "recovery"
+        "SpO2" -> "blood oxygen"
+        "Sleep duration" -> "sleep length"
+        else -> metric.lowercase()
     }
 }

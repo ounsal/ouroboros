@@ -44,8 +44,10 @@ import com.ouroboros.ring.R
 import com.ouroboros.ring.audio.SpeechOut
 import com.ouroboros.ring.db.RingDatabase
 import com.ouroboros.ring.readout.GemmaInference
+import com.ouroboros.ring.readout.SleepSnapshot
 import com.ouroboros.ring.readout.StatsCache
 import com.ouroboros.ring.readout.buildPrompt
+import com.ouroboros.ring.readout.sleepScore
 import com.ouroboros.ring.readout.templateReadout
 import com.ouroboros.ring.sync.SyncStatus
 import com.ouroboros.ring.wellbeing.ExerciseScript
@@ -73,7 +75,18 @@ fun TodayTab(
     val scope = rememberCoroutineScope()
 
     val latestHr by db.heartRateDao().observeLatest().collectAsState(initial = null)
+    val latestCombined by db.combinedHealthDao().observeLatest().collectAsState(initial = null)
     val latestSleep by db.sleepSummaryDao().observeLatest().collectAsState(initial = null)
+    // R11 lands HR via combined_health (key=9), not the dedicated key=6
+    // heart-rate stream that's still empty on the current build. Coalesce
+    // so the live HR card shows the freshest of either source.
+    val liveHrBpm: Int? = when {
+        latestHr != null && latestCombined?.heart_rate != null ->
+            if ((latestHr?.timestamp ?: 0L) >= (latestCombined?.timestamp ?: 0L))
+                latestHr?.heart_rate else latestCombined?.heart_rate
+        latestHr != null -> latestHr?.heart_rate
+        else -> latestCombined?.heart_rate
+    }
     val syncSnapshot by SyncStatus.state.collectAsState()
     val ttsState by SpeechOut.state.collectAsState()
     val isSpeaking by SpeechOut.speaking.collectAsState()
@@ -82,7 +95,6 @@ fun TodayTab(
     var generating by remember { mutableStateOf(false) }
     var modelPresent by remember { mutableStateOf(GemmaInference.isAnyAvailable(context)) }
     var modelLoaded by remember { mutableStateOf(GemmaInference.isLoaded()) }
-    var stepsToday by remember { mutableStateOf(0) }
 
     // Eager-load the model in the background so first tap is instant.
     LaunchedEffect(modelPresent) {
@@ -91,16 +103,15 @@ fun TodayTab(
         }
     }
 
-    // Today's steps: sum sport rows whose start_time falls in the local day.
-    LaunchedEffect(latestHr) {
-        val midnight = java.util.Calendar.getInstance().apply {
-            set(java.util.Calendar.HOUR_OF_DAY, 0)
-            set(java.util.Calendar.MINUTE, 0)
-            set(java.util.Calendar.SECOND, 0)
-            set(java.util.Calendar.MILLISECOND, 0)
-        }.timeInMillis
-        stepsToday = db.sportDao().since(midnight).sumOf { it.steps }
+    // Today's steps -- observed sum. Midnight is re-derived on every sync so
+    // crossing the local day boundary while the app is open updates the
+    // window. Keying off SyncStatus rather than a heart_rate Flow (which is
+    // empty by design now -- HR comes via combined_health).
+    var midnightMs by remember { mutableStateOf(localMidnight()) }
+    LaunchedEffect(syncSnapshot.lastAttemptMs) {
+        midnightMs = localMidnight()
     }
+    val stepsToday by db.sportDao().observeStepsSince(midnightMs).collectAsState(initial = 0)
 
     Column(
         modifier = Modifier
@@ -232,17 +243,14 @@ fun TodayTab(
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 SoftHeader("Right now")
 
-                // Sleep last night
-                Column {
-                    Text("Sleep last night", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(sleepLine(latestSleep), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                }
+                // Sleep last night -- score + total + breakdown.
+                SleepBlock(latestSleep)
 
                 // Heart rate now
                 Column {
                     Text("Heart rate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(
-                        latestHr?.let { "${it.heart_rate} bpm" } ?: "Waiting on the ring",
+                        liveHrBpm?.let { "$it bpm" } ?: "Waiting on the ring",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -311,12 +319,85 @@ private fun SoftHeader(text: String) {
     )
 }
 
-private fun sleepLine(s: com.ouroboros.ring.db.SleepSummaryEntity?): String {
-    if (s == null) return "Not tracked yet"
-    val total = s.deep_sleep_sec + s.light_sleep_sec + s.rem_sleep_sec
-    if (total < 60 * 60) return "Not enough wear time to track sleep"
-    val h = total / 3600
-    val m = (total % 3600) / 60
+@Composable
+private fun SleepBlock(s: com.ouroboros.ring.db.SleepSummaryEntity?) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            "Sleep last night",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (s == null) {
+            Text("Not tracked yet", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+            return@Column
+        }
+        val totalSec = s.deep_sleep_sec + s.light_sleep_sec + s.rem_sleep_sec
+        if (totalSec < 60 * 60) {
+            Text(
+                "Not enough wear time to track sleep",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            return@Column
+        }
+        val snap = SleepSnapshot(
+            startEpochMs = s.start_time,
+            endEpochMs = s.end_time,
+            deepSec = s.deep_sleep_sec,
+            lightSec = s.light_sleep_sec,
+            remSec = s.rem_sleep_sec,
+            wakeSec = s.wake_duration_sec,
+            wakeCount = s.wake_count,
+        )
+        val score = sleepScore(snap)
+        val total = formatHm(totalSec)
+        if (score == null) {
+            Text(total, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+            return@Column
+        }
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                "${score.total}",
+                style = MaterialTheme.typography.displaySmall,
+                fontWeight = FontWeight.SemiBold,
+                color = scoreColor(score.total),
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "${score.label.lowercase()} - $total",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        val deepM = s.deep_sleep_sec / 60
+        val remM = s.rem_sleep_sec / 60
+        val wakeNote = if (s.wake_count > 0) " - woke ${s.wake_count}x" else ""
+        Text(
+            "Deep ${deepM}m - REM ${remM}m$wakeNote",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun scoreColor(score: Int) = when {
+    score >= 85 -> MaterialTheme.colorScheme.primary
+    score >= 70 -> MaterialTheme.colorScheme.tertiary
+    score >= 50 -> MaterialTheme.colorScheme.secondary
+    else -> MaterialTheme.colorScheme.error
+}
+
+private fun localMidnight(): Long = java.util.Calendar.getInstance().apply {
+    set(java.util.Calendar.HOUR_OF_DAY, 0)
+    set(java.util.Calendar.MINUTE, 0)
+    set(java.util.Calendar.SECOND, 0)
+    set(java.util.Calendar.MILLISECOND, 0)
+}.timeInMillis
+
+private fun formatHm(sec: Int): String {
+    val h = sec / 3600
+    val m = (sec % 3600) / 60
     return when {
         m == 0 -> "${h}h"
         h == 0 -> "${m}m"
@@ -330,7 +411,13 @@ private fun softSyncLine(s: com.ouroboros.ring.sync.SyncSnapshot): String {
         com.ouroboros.ring.sync.Phase.Idle -> if (ago != null) "Last check $ago" else "Watching your ring quietly"
         com.ouroboros.ring.sync.Phase.Syncing -> "Catching up..."
         is com.ouroboros.ring.sync.Phase.Ok -> ago?.let { "Last check $it" } ?: "Just synced"
-        is com.ouroboros.ring.sync.Phase.Failed -> "Couldn't reach the ring -- I'll keep trying"
+        // Persistent failure stays visible. Brief flickers read gentle;
+        // a long unreachable stretch surfaces clearly so the user can act.
+        is com.ouroboros.ring.sync.Phase.Failed -> when {
+            s.consecutiveFailures <= 2 -> "Couldn't reach the ring -- I'll keep trying"
+            ago != null -> "Ring unreachable -- last check $ago"
+            else -> "Ring unreachable -- check Bluetooth and that it's worn"
+        }
     }
 }
 

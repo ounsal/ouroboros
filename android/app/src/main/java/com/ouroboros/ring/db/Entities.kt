@@ -126,6 +126,25 @@ data class ContextEntryEntity(
 )
 
 /**
+ * Slice 7c -- per-day notification fired log. One row per (local-day
+ * midnight, metric) we've already surfaced. Prevents the 5-min sync
+ * loop from re-firing the same anomaly notification dozens of times
+ * per day; the chip-context journal alone is not enough to dedup
+ * because we don't write to it until the user actually taps a chip.
+ */
+@Entity(
+    tableName = "anomaly_fired",
+    primaryKeys = ["day_bucket", "metric"],
+    indices = [Index("day_bucket")],
+)
+data class AnomalyFiredEntity(
+    val day_bucket: Long,         // epoch ms of local midnight of the day fired
+    val metric: String,
+    val fired_at: Long,           // epoch ms wall-clock when fired
+    val severity: String,         // "notable" | "extreme"
+)
+
+/**
  * Slice 6b -- one row per guided practice session (breathing, squats).
  * Pre/post HR + HRV are snapshots from the latest combined_health row at
  * session start and end; if no fresh sync happened around the session,
