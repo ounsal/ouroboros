@@ -5,15 +5,15 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
+        <!-- Health Connect reader state: token override and device-bound
+             changes tokens. Never leaves the phone. -->
+        <exclude domain="file" path="datastore/health_sync.preferences_pb" />
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
         <include .../>
         <exclude .../>
         -->
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="file" path="datastore/health_sync.preferences_pb" />
     </device-transfer>
-    -->
 </data-extraction-rules>

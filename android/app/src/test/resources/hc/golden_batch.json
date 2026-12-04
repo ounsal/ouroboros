@@ -1,0 +1,340 @@
+{
+  "contract": "hc-intake/1",
+  "batch_id": "0b9f6c1e-6d1c-4c58-9a0e-3a1f0c2d4e5f",
+  "kind": "changes",
+  "sent_at": "2026-12-05T14:00:03.000Z",
+  "device": {
+    "install_id": "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b",
+    "model": "SM-S928U1",
+    "sdk_int": 36,
+    "app_version_code": 2
+  },
+  "status": {
+    "hc_sdk_status": "available",
+    "permissions_granted": [
+      "READ_STEPS",
+      "READ_DISTANCE",
+      "READ_EXERCISE",
+      "READ_SLEEP",
+      "READ_HEART_RATE",
+      "READ_RESTING_HEART_RATE",
+      "READ_HEART_RATE_VARIABILITY",
+      "READ_OXYGEN_SATURATION",
+      "READ_WEIGHT",
+      "READ_BODY_FAT",
+      "READ_HEALTH_DATA_IN_BACKGROUND",
+      "READ_HEALTH_DATA_HISTORY"
+    ],
+    "permissions_missing": [],
+    "background_read": true,
+    "history_read": true,
+    "backfill_done": {
+      "Steps": true,
+      "Distance": true,
+      "ExerciseSession": true,
+      "SleepSession": true,
+      "HeartRate": true,
+      "RestingHeartRate": true,
+      "HeartRateVariabilityRmssd": true,
+      "OxygenSaturation": true,
+      "Weight": true,
+      "BodyFat": true
+    },
+    "last_error": null
+  },
+  "records": [
+    {
+      "record_id": "00000000-0000-4000-8000-000000000001",
+      "type": "Steps",
+      "origin": "com.fitbit.FitbitMobile",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T13:00:00.000Z",
+      "end": "2026-12-05T13:15:00.000Z",
+      "start_zone_offset_s": -18000,
+      "end_zone_offset_s": -18000,
+      "record": {
+        "count": 812,
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000002",
+      "type": "Distance",
+      "origin": "com.fitbit.FitbitMobile",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T13:00:00.000Z",
+      "end": "2026-12-05T13:15:00.000Z",
+      "start_zone_offset_s": -18000,
+      "end_zone_offset_s": -18000,
+      "record": {
+        "meters": 604.5,
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000003",
+      "type": "ExerciseSession",
+      "origin": "com.fitbit.FitbitMobile",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T12:00:00.000Z",
+      "end": "2026-12-05T12:45:00.000Z",
+      "start_zone_offset_s": -18000,
+      "end_zone_offset_s": -18000,
+      "record": {
+        "exercise_type": 79,
+        "title": "Walk",
+        "notes": null,
+        "segments": [
+          {
+            "start": "2026-12-05T12:00:00.000Z",
+            "end": "2026-12-05T12:45:00.000Z",
+            "segment_type": 64,
+            "repetitions": 0
+          }
+        ],
+        "laps": [
+          {
+            "start": "2026-12-05T12:00:00.000Z",
+            "end": "2026-12-05T12:20:00.000Z",
+            "length_m": 1600.0
+          }
+        ],
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000004",
+      "type": "SleepSession",
+      "origin": "com.ringconn.app",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T04:30:00.000Z",
+      "end": "2026-12-05T11:45:00.000Z",
+      "start_zone_offset_s": -18000,
+      "end_zone_offset_s": -18000,
+      "record": {
+        "title": null,
+        "notes": null,
+        "stages": [
+          {
+            "start": "2026-12-05T04:30:00.000Z",
+            "end": "2026-12-05T05:00:00.000Z",
+            "stage_code": 1,
+            "stage": "awake"
+          },
+          {
+            "start": "2026-12-05T05:00:00.000Z",
+            "end": "2026-12-05T07:00:00.000Z",
+            "stage_code": 4,
+            "stage": "light"
+          },
+          {
+            "start": "2026-12-05T07:00:00.000Z",
+            "end": "2026-12-05T09:00:00.000Z",
+            "stage_code": 5,
+            "stage": "deep"
+          },
+          {
+            "start": "2026-12-05T09:00:00.000Z",
+            "end": "2026-12-05T11:45:00.000Z",
+            "stage_code": 6,
+            "stage": "rem"
+          }
+        ],
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000005",
+      "type": "HeartRate",
+      "origin": "com.fitbit.FitbitMobile",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T13:00:00.000Z",
+      "end": "2026-12-05T13:02:00.000Z",
+      "start_zone_offset_s": -18000,
+      "end_zone_offset_s": -18000,
+      "record": {
+        "samples": [
+          {
+            "time": "2026-12-05T13:00:00.000Z",
+            "bpm": 72
+          },
+          {
+            "time": "2026-12-05T13:01:00.000Z",
+            "bpm": 75
+          },
+          {
+            "time": "2026-12-05T13:02:00.000Z",
+            "bpm": 74
+          }
+        ],
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000006",
+      "type": "RestingHeartRate",
+      "origin": "com.ringconn.app",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T11:45:00.000Z",
+      "end": "2026-12-05T11:45:00.000Z",
+      "start_zone_offset_s": -18000,
+      "end_zone_offset_s": -18000,
+      "record": {
+        "bpm": 54,
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000007",
+      "type": "HeartRateVariabilityRmssd",
+      "origin": "com.fitbit.FitbitMobile",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T11:00:00.000Z",
+      "end": "2026-12-05T11:00:00.000Z",
+      "start_zone_offset_s": -18000,
+      "end_zone_offset_s": -18000,
+      "record": {
+        "rmssd_ms": 41.2,
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000008",
+      "type": "OxygenSaturation",
+      "origin": "com.ringconn.app",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T10:00:00.000Z",
+      "end": "2026-12-05T10:00:00.000Z",
+      "start_zone_offset_s": -18000,
+      "end_zone_offset_s": -18000,
+      "record": {
+        "percent": 96.0,
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000009",
+      "type": "Weight",
+      "origin": "com.fitbit.FitbitMobile",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T12:30:00.000Z",
+      "end": "2026-12-05T12:30:00.000Z",
+      "start_zone_offset_s": null,
+      "end_zone_offset_s": null,
+      "record": {
+        "kg": 78.4,
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000010",
+      "type": "BodyFat",
+      "origin": "com.fitbit.FitbitMobile",
+      "last_modified": "2026-12-05T13:41:10.123Z",
+      "start": "2026-12-05T12:30:00.000Z",
+      "end": "2026-12-05T12:30:00.000Z",
+      "start_zone_offset_s": null,
+      "end_zone_offset_s": null,
+      "record": {
+        "percent": 18.6,
+        "metadata": {
+          "client_record_id": null,
+          "client_record_version": 0,
+          "recording_method": 0,
+          "device": {
+            "type": 0,
+            "manufacturer": null,
+            "model": null
+          }
+        }
+      }
+    }
+  ],
+  "deletions": [
+    {
+      "record_id": "00000000-0000-4000-8000-0000000000ff",
+      "type": "Steps"
+    }
+  ]
+}

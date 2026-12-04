@@ -6,6 +6,9 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
+    <!-- Health Connect reader state: token override and device-bound
+         changes tokens. Never leaves the phone. -->
+    <exclude domain="file" path="datastore/health_sync.preferences_pb" />
     <!--
    <include domain="sharedpref" path="."/>
    <exclude domain="sharedpref" path="device.xml"/>

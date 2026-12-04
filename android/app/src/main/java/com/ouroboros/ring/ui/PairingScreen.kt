@@ -24,6 +24,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -61,6 +62,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun PairingScreen(
     onPair: (mac: String, name: String?) -> Unit,
+    onContinueWithoutRing: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -110,6 +112,12 @@ fun PairingScreen(
                 Text("Ouroboros", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
                 Text("Pair your ring to get started.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+
+        // No ring: open the app as is (no fake pairing, no sample data).
+        // Kept at the top so it is on screen however long the list grows.
+        TextButton(onClick = onContinueWithoutRing) {
+            Text("Continue without a ring (Health Connect and settings)")
         }
 
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {

@@ -16,11 +16,14 @@ class RingPreferences(private val context: Context) {
     private val pairedNameKey = stringPreferencesKey("paired_name")
     private val speakWarningsKey = booleanPreferencesKey("speak_warnings")
     private val onboardedKey = booleanPreferencesKey("onboarded")
+    private val withoutRingKey = booleanPreferencesKey("without_ring")
 
     val pairedMac: Flow<String?> = context.dataStore.data.map { it[pairedMacKey] }
     val pairedName: Flow<String?> = context.dataStore.data.map { it[pairedNameKey] }
     val speakWarnings: Flow<Boolean> = context.dataStore.data.map { it[speakWarningsKey] ?: false }
     val onboarded: Flow<Boolean> = context.dataStore.data.map { it[onboardedKey] ?: false }
+    /** He chose "Continue without a ring": open the app unpaired (no fake pairing, no seeded data). */
+    val withoutRing: Flow<Boolean> = context.dataStore.data.map { it[withoutRingKey] ?: false }
 
     suspend fun setPaired(mac: String, name: String?) {
         context.dataStore.edit {
@@ -45,6 +48,10 @@ class RingPreferences(private val context: Context) {
     }
 
     /** Wipes every key in the DataStore. Used by Diagnostics -> Start over. */
+    suspend fun setWithoutRing(on: Boolean) {
+        context.dataStore.edit { it[withoutRingKey] = on }
+    }
+
     suspend fun clearAll() {
         context.dataStore.edit { it.clear() }
     }

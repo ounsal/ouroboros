@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext HTTP is allowed only to the BIGBRAIN health intake on its
+     tailnet address (traffic is inside Tailscale's WireGuard tunnel).
+     Everything else keeps the platform default: no cleartext. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">100.108.175.102</domain>
+    </domain-config>
+</network-security-config>

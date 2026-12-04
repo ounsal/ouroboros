@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.ouroboros.ring.audio.SpeechOut
 import com.ouroboros.ring.demo.DemoSeed
+import com.ouroboros.ring.health.HealthSyncScheduler
 import com.ouroboros.ring.journal.JournalScreen
 import com.ouroboros.ring.journal.OnboardingScreen
 import com.ouroboros.ring.prefs.RingPreferences
@@ -49,6 +50,9 @@ class MainActivity : ComponentActivity() {
         // Eager TTS init so the first Speak tap is instant. Engine lives
         // for process lifetime; shutdown only on Activity destroy.
         SpeechOut.init(applicationContext)
+        // Health Connect reader: hourly unique periodic work (KEEP, so
+        // repeat launches leave the schedule alone).
+        HealthSyncScheduler.ensureScheduled(applicationContext)
         setContent {
             OuroborosTheme {
                 AppRoot()
@@ -68,7 +72,8 @@ class MainActivity : ComponentActivity() {
  * Order of gates:
  *   1. Active full-screen overlays (exercise, voice journal) -- always win.
  *   2. Onboarding -- first launch only.
- *   3. Pairing -- if no MAC stored.
+ *   3. Pairing -- if no MAC stored, unless he chose "Continue without a
+ *      ring" (then the main scaffold opens unpaired, Settings reachable).
  *   4. Main scaffold with bottom NavigationBar (Today / Talk / Patterns / Settings).
  *
  * The continuous SyncService starts on first composition once we have a
@@ -83,6 +88,7 @@ fun AppRoot() {
     val pairedMac by prefs.pairedMac.collectAsState(initial = null)
     val pairedName by prefs.pairedName.collectAsState(initial = null)
     val onboarded by prefs.onboarded.collectAsState(initial = false)
+    val withoutRing by prefs.withoutRing.collectAsState(initial = false)
 
     // Tiny gate so the pairing/onboarding screens don't flash for returning
     // users while DataStore is loading on first composition.
@@ -117,16 +123,18 @@ fun AppRoot() {
         activeJournal -> JournalScreen(onExit = { activeJournal = false })
         activeProfile -> ProfileScreen(onExit = { activeProfile = false })
         !onboarded -> OnboardingScreen(onComplete = { scope.launch { prefs.setOnboarded(true) } })
-        mac == null -> Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
+        mac == null && !withoutRing -> Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
             PairingScreen(
                 modifier = Modifier.padding(padding),
                 onPair = { newMac, newName -> scope.launch { prefs.setPaired(newMac, newName) } },
+                onContinueWithoutRing = { scope.launch { prefs.setWithoutRing(true) } },
             )
         }
         else -> MainScaffold(
             pairedMac = mac,
             pairedName = pairedName,
             onUnpair = { scope.launch { prefs.clearPaired() } },
+            onPairRing = { scope.launch { prefs.setWithoutRing(false) } },
             onStartExercise = { activeExercise = it },
             onStartJournal = { activeJournal = true },
             onOpenProfile = { activeProfile = true },
@@ -136,9 +144,10 @@ fun AppRoot() {
 
 @Composable
 private fun MainScaffold(
-    pairedMac: String,
+    pairedMac: String?,
     pairedName: String?,
     onUnpair: () -> Unit,
+    onPairRing: () -> Unit,
     onStartExercise: (ExerciseScript) -> Unit,
     onStartJournal: () -> Unit,
     onOpenProfile: () -> Unit,
@@ -180,6 +189,7 @@ private fun MainScaffold(
                     pairedMac = pairedMac,
                     pairedName = pairedName,
                     onUnpair = onUnpair,
+                    onPairRing = onPairRing,
                     onOpenProfile = onOpenProfile,
                 )
             }

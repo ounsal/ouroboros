@@ -1,5 +1,17 @@
 package com.ouroboros.ring.ui
 
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.health.connect.client.PermissionController
+import com.ouroboros.ring.BuildConfig
+import com.ouroboros.ring.health.HcContract
+import com.ouroboros.ring.health.HealthConnectSource
+import com.ouroboros.ring.health.HealthSyncPrefs
+import com.ouroboros.ring.health.HealthSyncScheduler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -57,9 +69,10 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun SettingsTab(
-    pairedMac: String,
+    pairedMac: String?,
     pairedName: String?,
     onUnpair: () -> Unit,
+    onPairRing: () -> Unit,
     onOpenProfile: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -122,21 +135,33 @@ fun SettingsTab(
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Ring", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(pairedName ?: "Paired ring", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                        Text(pairedMac, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (pairedMac == null) {
+                    Text(
+                        "No ring paired.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(onClick = onPairRing, modifier = Modifier.fillMaxWidth()) { Text("Pair a ring") }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(pairedName ?: "Paired ring", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(pairedMac, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = onUnpair) { Text("Unpair", color = MaterialTheme.colorScheme.primary) }
                     }
-                    TextButton(onClick = onUnpair) { Text("Unpair", color = MaterialTheme.colorScheme.primary) }
+                    Text(syncDetailLine(syncSnapshot), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedButton(
+                        onClick = { SyncService.tick(context) },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = syncSnapshot.phase !is Phase.Syncing,
+                    ) { Text(if (syncSnapshot.phase is Phase.Syncing) "Syncing..." else "Sync now") }
                 }
-                Text(syncDetailLine(syncSnapshot), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedButton(
-                    onClick = { SyncService.tick(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = syncSnapshot.phase !is Phase.Syncing,
-                ) { Text(if (syncSnapshot.phase is Phase.Syncing) "Syncing..." else "Sync now") }
             }
         }
+
+        // HEALTH CONNECT
+        HealthConnectSection()
 
         // VOICE
         val ttsState by SpeechOut.state.collectAsState()
@@ -369,5 +394,150 @@ private fun agoLong(millis: Long): String {
         s < 3600 -> "${s / 60} minutes ago"
         s < 86400 -> "${s / 3600} hours ago"
         else -> "${s / 86400} days ago"
+    }
+}
+
+/**
+ * Health Connect reader: SDK status, permissions out of 12, Grant, the
+ * intake URL and masked token overrides, last sync, last error, Sync now.
+ */
+@Composable
+private fun HealthConnectSection() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val hcPrefs = remember { HealthSyncPrefs(context) }
+    val lastSuccess by hcPrefs.lastSuccessFlow.collectAsState(initial = null)
+    val lastError by hcPrefs.lastErrorFlow.collectAsState(initial = null)
+    val urlOverride by hcPrefs.urlOverride.collectAsState(initial = "")
+    val tokenOverride by hcPrefs.tokenOverride.collectAsState(initial = "")
+    val running by remember { HealthSyncScheduler.running(context) }.collectAsState(initial = false)
+
+    var refresh by remember { mutableStateOf(0) }
+    var sdk by remember { mutableStateOf(HcContract.SDK_UNAVAILABLE) }
+    var granted by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var bgAvailable by remember { mutableStateOf(false) }
+    var histAvailable by remember { mutableStateOf(false) }
+    var urlField by remember { mutableStateOf<String?>(null) }
+    var tokenField by remember { mutableStateOf<String?>(null) }
+    var saved by remember { mutableStateOf("") }
+
+    LaunchedEffect(refresh) {
+        val source = HealthConnectSource(context)
+        sdk = source.sdkStatus()
+        if (sdk == HcContract.SDK_AVAILABLE) {
+            granted = runCatching { source.grantedPermissions() }.getOrDefault(emptySet())
+            // Check feature availability before asking for background and history.
+            bgAvailable = source.backgroundReadAvailable()
+            histAvailable = source.historyReadAvailable()
+        }
+    }
+
+    val launcher = rememberLauncherForActivityResult(
+        PermissionController.createRequestPermissionResultContract(),
+    ) { _ ->
+        refresh++
+        HealthSyncScheduler.syncNow(context)
+    }
+
+    val grantedCount = HcContract.ALL_PERMISSIONS.count { it in granted }
+    val total = HcContract.ALL_PERMISSIONS.size
+
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Health Connect", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+            Text(
+                when (sdk) {
+                    HcContract.SDK_AVAILABLE -> "Health Connect: available"
+                    HcContract.SDK_UPDATE_REQUIRED -> "Health Connect: needs an update"
+                    else -> "Health Connect: not available on this phone"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text("Permissions granted: $grantedCount of $total", style = MaterialTheme.typography.bodyMedium)
+            if (sdk == HcContract.SDK_AVAILABLE) {
+                OutlinedButton(
+                    onClick = {
+                        launcher.launch(HealthConnectSource.permissionsToRequest(bgAvailable, histAvailable))
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Grant permissions") }
+            } else if (sdk == HcContract.SDK_UPDATE_REQUIRED) {
+                OutlinedButton(
+                    onClick = {
+                        val uri = Uri.parse(
+                            "market://details?id=${HealthConnectSource.PROVIDER_PACKAGE}&url=healthconnect%3A%2F%2Fonboarding",
+                        )
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, uri).setPackage("com.android.vending")
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Update Health Connect") }
+            }
+
+            Text(
+                lastSuccess?.let { "Last sync ${agoLong(System.currentTimeMillis() - it.toEpochMilli())}" }
+                    ?: "No sync yet.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            lastError?.let {
+                Text("Last error: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            OutlinedButton(
+                onClick = { HealthSyncScheduler.syncNow(context) },
+                enabled = !running,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (running) "Syncing..." else "Sync now") }
+
+            Spacer(Modifier.height(4.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Text(
+                "Server. Leave blank to use the address and token built into this app.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedTextField(
+                value = urlField ?: urlOverride,
+                onValueChange = { urlField = it; saved = "" },
+                label = { Text("Intake URL") },
+                placeholder = { Text(BuildConfig.HC_INTAKE_URL.ifBlank { "http://host:port" }) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = tokenField ?: tokenOverride,
+                onValueChange = { tokenField = it; saved = "" },
+                label = { Text("Intake token") },
+                placeholder = {
+                    Text(if (BuildConfig.HC_INTAKE_TOKEN.isNotBlank()) "built-in token" else "not set")
+                },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    saved,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = {
+                    scope.launch {
+                        urlField?.let { hcPrefs.setUrlOverride(it) }
+                        tokenField?.let { hcPrefs.setTokenOverride(it) }
+                        urlField = null
+                        tokenField = null
+                        saved = "Saved."
+                    }
+                }) { Text("Save") }
+            }
+        }
     }
 }

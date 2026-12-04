@@ -17,10 +17,31 @@ android {
         applicationId = "com.ouroboros.ring"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // Health Connect intake endpoint and bearer token. Passed at build
+        // time as Gradle properties (ORG_GRADLE_PROJECT_hcIntakeUrl /
+        // ORG_GRADLE_PROJECT_hcIntakeToken). Never commit real values; the
+        // default is empty and Settings can override both on the phone.
+        buildConfigField("String", "HC_INTAKE_URL", buildConfigString(gradleProp("hcIntakeUrl")))
+        buildConfigField("String", "HC_INTAKE_TOKEN", buildConfigString(gradleProp("hcIntakeToken")))
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            // A stable keystore lets each rebuilt debug APK install over the
+            // last one. Falls back to the default debug keystore when unset.
+            val ks = gradleProp("ouroborosDebugKeystore")
+            if (ks.isNotBlank()) {
+                storeFile = file(ks)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
@@ -38,8 +59,14 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
+
+fun gradleProp(name: String): String = providers.gradleProperty(name).orNull?.trim() ?: ""
+
+fun buildConfigString(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 // Canonical config for a Kotlin-only project: have Room emit Kotlin DAO
 // implementations rather than Java. Eliminates a class of interop friction
@@ -72,6 +99,9 @@ dependencies {
     implementation(libs.litertlm)
     // Slice 4b: persistent prefs (paired ring MAC)
     implementation(libs.androidx.datastore.preferences)
+    // Health Connect reader
+    implementation(libs.androidx.health.connect.client)
+    implementation(libs.androidx.work.runtime.ktx)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
