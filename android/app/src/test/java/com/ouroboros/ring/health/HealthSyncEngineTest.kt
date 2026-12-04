@@ -33,6 +33,16 @@ class HealthSyncEngineTest {
         /** Thrown by the readRecords call with this 1-based index, to model a quota hit. */
         var failReadAt: Int = 0
         var failWith: Exception? = null
+        /** Records the client cannot load (e.g. Steps with start == end): a read whose window holds one throws. */
+        val badInstants = mutableMapOf<HcType, MutableList<Instant>>()
+        /** When true, only the page whose span holds a bad record throws (earlier pages read fine). */
+        var badFailsPageOnly = false
+        var badReads = 0
+        /** getChanges for these tokens throws, as the client does on a changed record it cannot load. */
+        val badTokens = mutableSetOf<String>()
+        /** Thrown by every readRecords call (a failure at the same spot every pass). */
+        var failAllReads: Exception? = null
+        var invertedReads = 0
         private var readCalls = 0
         private var tokenSeq = 0
 
@@ -50,6 +60,7 @@ class HealthSyncEngineTest {
         override suspend fun getChanges(type: HcType, token: String): ChangesPage {
             log += "changes:${type.wire}:$token"
             refuse?.let { throw it }
+            if (token in badTokens) throw IllegalArgumentException("startTime must be before endTime.")
             return changes[token] ?: ChangesPage(emptyList(), emptyList(), token, hasMore = false, tokenExpired = false)
         }
 
@@ -62,15 +73,37 @@ class HealthSyncEngineTest {
         ): RecordsPage {
             log += "read:${type.wire}:${HcTime.format(start)}:${pageToken ?: "-"}"
             refuse?.let { throw it }
+            failAllReads?.let { throw it }
             if (++readCalls == failReadAt) throw failWith!!
+            // TimeRangeFilter.between rejects an empty or inverted window.
+            if (!start.isBefore(end)) invertedReads += 1
+            require(start.isBefore(end)) { "end time needs be after start time" }
             if (pageToken == null) reads += Triple(type, start, end)
             val floor = historyFloor?.takeIf { HcContract.PERM_HISTORY !in granted }
+            // Start inclusive, end exclusive, by record start time, as the real filter.
+            val inWindow = { s: Instant -> !s.isBefore(start) && s.isBefore(end) }
+            val visible = { s: Instant -> floor == null || !s.isBefore(floor) }
             val all = records.getValue(type)
-                .filter { val s = HcTime.parse(it.start); !s.isBefore(start) && !s.isAfter(end) }
-                .filter { floor == null || !HcTime.parse(it.start).isBefore(floor) }
+                .filter { val s = HcTime.parse(it.start); inWindow(s) && visible(s) }
                 .sortedBy { it.start }
             val from = pageToken?.toInt() ?: 0
             val page = all.drop(from).take(pageSize)
+            // The Jetpack client fails a read that holds a record it cannot load.
+            val bad = badInstants[type].orEmpty().filter { inWindow(it) && visible(it) }
+            if (bad.isNotEmpty()) {
+                val fails = if (!badFailsPageOnly) {
+                    true
+                } else {
+                    // Only the page whose span holds it: [this page's start, next page's first record).
+                    val lo = if (from == 0) start else HcTime.parse(all[from].start)
+                    val hi = if (from + pageSize < all.size) HcTime.parse(all[from + pageSize].start) else end
+                    bad.any { !it.isBefore(lo) && it.isBefore(hi) }
+                }
+                if (fails) {
+                    badReads += 1
+                    throw IllegalArgumentException("startTime must be before endTime.")
+                }
+            }
             val next = if (from + pageSize < all.size) (from + pageSize).toString() else null
             return RecordsPage(page, next)
         }
@@ -1006,5 +1039,394 @@ class HealthSyncEngineTest {
         assertEquals(listOf("id-2", "id-3"), poster.accepted.flatMap { b -> b.records.map { it.recordId } })
         assertTrue(state.done(HcType.STEPS))
         assertEquals(2, state.passPosted)
+    }
+
+    // ---- bad-record skip 2026-12-04 ----
+
+    private val unreadableNote = "skipped 1 unreadable record window(s) (IllegalArgumentException: startTime must be before endTime.)"
+
+    private fun postedIds() = poster.accepted.flatMap { b -> b.records.map { it.recordId } }.toSet()
+
+    /** The skip heartbeat comes before any record past the bad instant, and nothing past it before. */
+    private fun assertSkipAckedBeforePassing(bad: Instant, note: String = "unreadable record window") {
+        val firstNote = poster.accepted.indexOfFirst { it.status.lastError?.contains(note) == true }
+        assertTrue("no acknowledged batch carries the skip", firstNote >= 0)
+        assertEquals(HcContract.KIND_HEARTBEAT, poster.accepted[firstNote].kind)
+        val before = poster.accepted.take(firstNote).flatMap { it.records }
+        assertTrue(before.none { HcTime.parse(it.start).isAfter(bad) })
+    }
+
+    @Test
+    fun aBadRecordMidBackfillIsSkippedAndTheBackfillFinishes() = runTest {
+        state.reconcile = now
+        val base = now.minus(Duration.ofDays(180))
+        for (i in 1..25) source.records.getValue(HcType.STEPS) += steps(i, base.plus(Duration.ofHours(i.toLong())))
+        // Between id-12 and id-13, at an odd millisecond.
+        val bad = base.plus(Duration.ofHours(12)).plusSeconds(420).plusMillis(123)
+        source.badInstants[HcType.STEPS] = mutableListOf(bad)
+
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 5).run())
+
+        assertTrue(HcType.entries.all { state.done(it) })
+        assertEquals((1..25).map { "id-$it" }.toSet(), postedIds())
+        assertSkipAckedBeforePassing(bad)
+        assertTrue(poster.accepted.any { it.status.lastError == unreadableNote })
+        assertEquals(unreadableNote, state.error)
+        // Narrowed to the 1 ms that holds the bad record; never an empty window.
+        assertTrue(source.reads.any { it.first == HcType.STEPS && it.second == bad && it.third == bad.plusMillis(1) })
+        assertEquals(0, source.invertedReads)
+        // Other types read once each, no bisect.
+        for (t in HcType.entries - HcType.STEPS) assertEquals(1, source.reads.count { it.first == t })
+        assertEquals("tok-1", state.token(HcType.STEPS))
+    }
+
+    @Test
+    fun aBadRecordFailingOnlyItsPageKeepsTheEarlierPages() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        source.badFailsPageOnly = true
+        val base = now.minus(Duration.ofDays(30))
+        for (i in 1..20) source.records.getValue(HcType.STEPS) += steps(i, base.plus(Duration.ofHours(i.toLong())))
+        val bad = base.plus(Duration.ofHours(14)).plusSeconds(1)
+        source.badInstants[HcType.STEPS] = mutableListOf(bad)
+
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 3).run())
+        assertTrue(state.done(HcType.STEPS))
+        assertEquals((1..20).map { "id-$it" }.toSet(), postedIds())
+        assertSkipAckedBeforePassing(bad)
+        assertEquals(unreadableNote, state.error)
+        // The bisect restarts at the last acknowledged record, not at the epoch.
+        assertTrue(source.reads.drop(1).all { it.second >= base })
+        assertEquals(0, source.invertedReads)
+    }
+
+    @Test
+    fun twoBadRecordsInOneTypeAreBothSkipped() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        val base = now.minus(Duration.ofDays(90))
+        for (i in 1..30) source.records.getValue(HcType.STEPS) += steps(i, base.plus(Duration.ofHours(i.toLong())))
+        val bad1 = base.plus(Duration.ofHours(5)).plusMillis(1)
+        val bad2 = base.plus(Duration.ofHours(22)).plusSeconds(30)
+        source.badInstants[HcType.STEPS] = mutableListOf(bad1, bad2)
+
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 4).run())
+        assertTrue(state.done(HcType.STEPS))
+        assertEquals((1..30).map { "id-$it" }.toSet(), postedIds())
+        assertEquals(
+            "skipped 2 unreadable record window(s) (IllegalArgumentException: startTime must be before endTime.)",
+            state.error,
+        )
+        assertSkipAckedBeforePassing(bad1)
+        assertEquals(0, source.invertedReads)
+    }
+
+    @Test
+    fun aBadRecordAtARecordsOwnStartSkipsOnlyThatMillisecond() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        val base = now.minus(Duration.ofDays(10))
+        for (i in 1..6) source.records.getValue(HcType.STEPS) += steps(i, base.plus(Duration.ofHours(i.toLong())))
+        // Same instant as id-3: only that millisecond can be skipped.
+        val bad = base.plus(Duration.ofHours(3))
+        source.badInstants[HcType.STEPS] = mutableListOf(bad)
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 2).run())
+        assertTrue(state.done(HcType.STEPS))
+        assertEquals(setOf("id-1", "id-2", "id-4", "id-5", "id-6"), postedIds())
+        assertEquals(unreadableNote, state.error)
+        assertEquals(0, source.invertedReads)
+    }
+
+    @Test
+    fun aSkipWithoutAnAckDoesNotMoveTheCursorPastIt() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        val base = now.minus(Duration.ofDays(10))
+        for (i in 1..6) source.records.getValue(HcType.STEPS) += steps(i, base.plus(Duration.ofHours(i.toLong())))
+        val bad = base.plus(Duration.ofHours(3)).plusSeconds(10)
+        source.badInstants[HcType.STEPS] = mutableListOf(bad)
+        poster.respond = { b ->
+            if (b.status.lastError?.contains("unreadable") == true) PostResult.ServerError(503) else PostResult.Ok("{}")
+        }
+        assertEquals(SyncOutcome.RETRY, engine(pageSize = 2).run())
+        assertFalse(state.done(HcType.STEPS))
+        // At most at the bad record (a read from there still holds it), never past it.
+        assertFalse(state.cursor(HcType.STEPS)!!.isAfter(bad))
+
+        poster.respond = { PostResult.Ok("{}") }
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 2).run())
+        assertTrue(state.done(HcType.STEPS))
+        assertEquals((1..6).map { "id-$it" }.toSet(), postedIds())
+    }
+
+    @Test
+    fun aTimeBoxMidBisectResumesFromTheSavedCursor() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        val base = now.minus(Duration.ofDays(180))
+        for (i in 1..12) source.records.getValue(HcType.STEPS) += steps(i, base.plus(Duration.ofDays(i.toLong() * 10)))
+        val bad = base.plus(Duration.ofDays(65)).plusMillis(7)
+        source.badInstants[HcType.STEPS] = mutableListOf(bad)
+        // About 100 clock reads per pass: less than the ~80-read gallop and halving
+        // from the epoch plus the posts, so the bisect spans several passes.
+        tick = Duration.ofSeconds(5)
+
+        var runs = 0
+        var outcome: SyncOutcome
+        val cursors = mutableListOf<Instant?>()
+        do {
+            outcome = engine(pageSize = 2).run()
+            cursors += state.cursor(HcType.STEPS)
+            runs += 1
+        } while (outcome == SyncOutcome.CONTINUE && runs < 200)
+        assertEquals("runs=$runs cursors=$cursors", SyncOutcome.SUCCESS, outcome)
+        assertTrue("runs=$runs", runs >= 2)
+        assertTrue(state.done(HcType.STEPS))
+        assertEquals((1..12).map { "id-$it" }.toSet(), postedIds())
+        // The cursor never moved backward across the continuations.
+        val seen = cursors.dropLast(1).filterNotNull()
+        assertEquals(seen.sorted(), seen)
+        assertTrue(poster.accepted.any { it.status.lastError?.contains("unreadable record window") == true })
+        assertEquals(0, source.invertedReads)
+    }
+
+    @Test
+    fun aBadRecordInARecoveryReplayIsSkipped() = runTest {
+        steadySteps()
+        val lastOk = now.minus(Duration.ofDays(20))
+        state.edit(HcType.STEPS) { it.copy(watermarkMs = lastOk.toEpochMilli()) }
+        source.changes["t0"] = ChangesPage(emptyList(), emptyList(), "t0", hasMore = false, tokenExpired = true)
+        for (i in 1..10) source.records.getValue(HcType.STEPS) += steps(i, now.minus(Duration.ofDays(21L - 2 * i)))
+        val bad = now.minus(Duration.ofDays(10)).plusMillis(500)
+        source.badInstants[HcType.STEPS] = mutableListOf(bad)
+
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 3).run())
+        val ts = state.ts(HcType.STEPS)
+        assertNull(ts.recoveryFromMs)
+        assertNull(ts.recoveryCursorMs)
+        assertEquals("tok-1", ts.changesToken)
+        assertEquals((1..10).map { "id-$it" }.toSet(), postedIds())
+        assertSkipAckedBeforePassing(bad)
+        assertEquals(unreadableNote, state.error)
+        assertEquals(0, source.invertedReads)
+    }
+
+    @Test
+    fun aBadRecordInTheReconcileIsSkipped() = runTest {
+        steadySteps()
+        state.reconcile = now.minus(Duration.ofHours(25))
+        for (i in 0 until 12) source.records.getValue(HcType.STEPS) += steps(i, now.minus(Duration.ofHours(46L - 3 * i)))
+        val bad = now.minus(Duration.ofHours(20)).plusMillis(3)
+        source.badInstants[HcType.STEPS] = mutableListOf(bad)
+
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 4).run())
+        assertNull(state.reconcileRun)
+        assertTrue(state.reconcile!! >= now)
+        assertEquals((0 until 12).map { "id-$it" }.toSet(), postedIds())
+        assertSkipAckedBeforePassing(bad)
+        assertEquals(unreadableNote, state.error)
+        assertEquals(0, source.invertedReads)
+    }
+
+    @Test
+    fun anErrorAfterProgressIsReportedAndContinues() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        val t1 = now.minusSeconds(3 * 3600)
+        val t2 = now.minusSeconds(2 * 3600)
+        source.records.getValue(HcType.STEPS) += listOf(steps(1, t1), steps(2, t2), steps(3, now.minusSeconds(3600)))
+        source.failReadAt = 3
+        source.failWith = IllegalStateException("provider went away")
+
+        assertEquals(SyncOutcome.CONTINUE, engine(pageSize = 1).run())
+        assertEquals(t2, state.cursor(HcType.STEPS))
+        val last = poster.accepted.last()
+        assertEquals(HcContract.KIND_HEARTBEAT, last.kind)
+        assertEquals("IllegalStateException: provider went away", last.status.lastError)
+        assertEquals("IllegalStateException: provider went away", state.error)
+
+        // The continuation fails at the same spot: no progress, so no further continuation.
+        source.failReadAt = 0
+        source.refuse = IllegalStateException("provider went away")
+        poster.accepted.clear()
+        assertEquals(SyncOutcome.FAILED, engine(pageSize = 1).run())
+        assertEquals(t2, state.cursor(HcType.STEPS))
+        assertTrue(poster.accepted.single().status.lastError!!.contains("IllegalStateException: provider went away"))
+    }
+
+    @Test
+    fun anErrorWithoutProgressIsReportedAndFails() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        source.records.getValue(HcType.STEPS) += steps(1, now.minusSeconds(3600))
+        source.failReadAt = 1
+        source.failWith = IllegalStateException("provider went away")
+        assertEquals(SyncOutcome.FAILED, engine().run())
+        val b = poster.sent.single()
+        assertEquals(HcContract.KIND_HEARTBEAT, b.kind)
+        assertEquals("IllegalStateException: provider went away", b.status.lastError)
+        assertEquals("IllegalStateException: provider went away", state.error)
+        assertFalse(state.done(HcType.STEPS))
+    }
+
+    @Test
+    fun anUnreadableChangesFeedReopensTheBackfillAndOtherTypesGoOn() = runTest {
+        steadySteps()
+        source.granted = setOf("READ_STEPS", "READ_WEIGHT")
+        state.edit(HcType.WEIGHT) { it.copy(backfillDone = true, backfillHistory = true, changesToken = "w0") }
+        val w = steps(99, now.minusSeconds(600)).copy(recordId = "w-1", type = HcType.WEIGHT.wire)
+        source.changes["w0"] = ChangesPage(listOf(w), emptyList(), "w1", hasMore = false, tokenExpired = false)
+        val lastOk = now.minus(Duration.ofDays(20))
+        // A stale backfill cursor must not survive the reopen: it starts at the epoch.
+        state.edit(HcType.STEPS) { it.copy(watermarkMs = lastOk.toEpochMilli(), backfillCursorMs = 12345L) }
+        // A changed Steps record the client cannot load: getChanges on t0 throws every time.
+        source.badTokens += "t0"
+        for (i in 1..10) source.records.getValue(HcType.STEPS) += steps(i, now.minus(Duration.ofDays(21L - 2 * i)))
+        // A valid record dated a year before the watermark, written after t0 was taken:
+        // the old feed would have shown it, a watermark replay would not reach it.
+        val old = steps(500, lastOk.minus(Duration.ofDays(365))).copy(recordId = "old-1")
+        source.records.getValue(HcType.STEPS) += old
+        val bad = now.minus(Duration.ofDays(10)).plusMillis(500)
+        source.badInstants[HcType.STEPS] = mutableListOf(bad)
+
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 3).run())
+        val ts = state.ts(HcType.STEPS)
+        assertTrue(ts.backfillDone)
+        assertNull(ts.backfillCursorMs)
+        assertNull(ts.recoveryFromMs)
+        assertNull(ts.recoveryCursorMs)
+        assertNull(ts.pendingToken)
+        // The fresh token, taken before any read, replaced the poisoned one.
+        assertEquals("tok-1", ts.changesToken)
+        assertEquals(now.toEpochMilli(), ts.watermarkMs)
+        assertTrue(source.log.indexOf("token:Steps:tok-1") < source.log.indexOfFirst { it.startsWith("read:Steps") })
+        // Read again from the epoch, so the year-old record is posted.
+        assertEquals(Instant.EPOCH, source.reads.first { it.first == HcType.STEPS }.second)
+        assertEquals((1..10).map { "id-$it" }.toSet() + "old-1" + "w-1", postedIds())
+        // Deletions in the discarded feed are reported; upserts are all re-read.
+        val gap = HealthSyncEngine.mergeGap(null, lastOk, now)
+        assertEquals(gap, ts.deletionsUnresolved)
+        assertNull(ts.upsertsUnresolved)
+        assertTrue(poster.accepted.any { it.status.deletionsUnresolved["Steps"] == gap })
+        assertTrue(poster.accepted.none { it.status.upsertsUnresolved.containsKey("Steps") })
+        // The bad window was skipped once.
+        assertSkipAckedBeforePassing(bad)
+        // The other type ran in the same pass.
+        assertEquals("w1", state.token(HcType.WEIGHT))
+        val note = "changes feed unreadable for Steps; re-reading from the epoch"
+        assertEquals("$note; $unreadableNote", state.error)
+        assertTrue(poster.accepted.any { it.status.lastError?.contains(note) == true })
+        assertEquals(0, source.invertedReads)
+
+        // The next pass reads the new token and leaves the bad one alone.
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 3).run())
+        assertTrue(source.log.last { it.startsWith("changes:Steps") } == "changes:Steps:tok-1")
+        assertEquals(1, source.log.count { it == "changes:Steps:t0" })
+        assertNull(state.error)
+    }
+
+    @Test
+    fun anUnreadableChangesFeedCutByTheTimeBoxContinuesTheBackfill() = runTest {
+        steadySteps()
+        source.badTokens += "t0"
+        val base = now.minus(Duration.ofDays(400))
+        for (i in 1..12) source.records.getValue(HcType.STEPS) += steps(i, base.plus(Duration.ofDays(i.toLong() * 30)))
+        tick = Duration.ofSeconds(60)
+
+        var runs = 0
+        var outcome: SyncOutcome
+        do {
+            outcome = engine(pageSize = 2).run()
+            runs += 1
+        } while (outcome == SyncOutcome.CONTINUE && runs < 50)
+        assertEquals(SyncOutcome.SUCCESS, outcome)
+        assertTrue("runs=$runs", runs >= 2)
+        assertTrue(state.done(HcType.STEPS))
+        assertEquals("tok-1", state.token(HcType.STEPS))
+        assertEquals((1..12).map { "id-$it" }.toSet(), postedIds())
+        // The poisoned token was read once; later passes resumed the backfill.
+        assertEquals(1, source.log.count { it == "changes:Steps:t0" })
+    }
+
+    @Test
+    fun aQuietFlushDoesNotKeepAFailingReconcileContinuing() = runTest {
+        steadySteps()
+        // Every pass moves the quiet type's watermark (the clock ticks).
+        tick = Duration.ofSeconds(1)
+        state.reconcile = now.minus(Duration.ofHours(25))
+        source.records.getValue(HcType.STEPS) += steps(1, now.minusSeconds(7200))
+        source.failAllReads = IllegalStateException("provider went away")
+
+        val outcomes = mutableListOf<SyncOutcome>()
+        val watermarks = mutableListOf<Long?>()
+        repeat(4) {
+            outcomes += engine().run()
+            watermarks += state.ts(HcType.STEPS).watermarkMs
+        }
+        // The flush moved the watermark every pass ...
+        assertEquals(watermarks.distinct(), watermarks)
+        // ... but only the pass that created the reconcile run counts as progress.
+        assertEquals(
+            listOf(SyncOutcome.CONTINUE, SyncOutcome.FAILED, SyncOutcome.FAILED, SyncOutcome.FAILED),
+            outcomes,
+        )
+        assertNotNull(state.reconcileRun)
+        assertEquals("IllegalStateException: provider went away", state.error)
+    }
+
+    @Test
+    fun anErrorIsSavedBeforeTheHeartbeatThatCarriesIt() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        source.records.getValue(HcType.STEPS) += steps(1, now.minusSeconds(3600))
+        source.failReadAt = 1
+        source.failWith = IllegalStateException("provider went away")
+        // Android stops the job during the status post.
+        poster.respond = { throw CancellationException("job stopped") }
+        var cancelled = false
+        try {
+            engine().run()
+        } catch (e: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertEquals("IllegalStateException: provider went away", state.error)
+    }
+
+    @Test
+    fun anErrorReportLostToA503Retries() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        source.records.getValue(HcType.STEPS) += steps(1, now.minusSeconds(3600))
+        source.failReadAt = 1
+        source.failWith = IllegalStateException("provider went away")
+        poster.respond = { PostResult.ServerError(503) }
+        assertEquals(SyncOutcome.RETRY, engine().run())
+        val b = poster.sent.single()
+        assertEquals(HcContract.KIND_HEARTBEAT, b.kind)
+        assertTrue(poster.accepted.isEmpty())
+        // Saved on the phone before the post.
+        assertEquals("IllegalStateException: provider went away", state.error)
+        assertFalse(state.done(HcType.STEPS))
+    }
+
+    @Test
+    fun anAcknowledgedOrRefusedErrorReportFails() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        source.records.getValue(HcType.STEPS) += steps(1, now.minusSeconds(3600))
+        source.failWith = IllegalStateException("provider went away")
+
+        // Acknowledged: the server has the error, nothing to retry.
+        source.failReadAt = 1
+        assertEquals(SyncOutcome.FAILED, engine().run())
+        assertEquals(1, poster.accepted.size)
+
+        // Refused for good (401): a retry would only fail again.
+        source.failReadAt = 0
+        source.refuse = IllegalStateException("provider went away")
+        poster.respond = { PostResult.Unauthorized }
+        assertEquals(SyncOutcome.FAILED, engine().run())
+        assertEquals("IllegalStateException: provider went away", state.error)
     }
 }

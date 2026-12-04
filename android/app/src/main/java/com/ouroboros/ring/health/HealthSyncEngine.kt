@@ -30,6 +30,12 @@ data class DeviceInfo(val model: String, val sdkInt: Int, val appVersionCode: In
  *    read was granted for all of it; when history read is granted later, a
  *    limited backfill is reopened from the epoch.
  *  - Steady state: getChanges, post, save nextChangesToken only after 200.
+ *  - A changes feed the client cannot load (getChanges throws
+ *    IllegalArgumentException on a bad changed record; noted in
+ *    last_error): new token first (pending), then the backfill reopens
+ *    from the epoch, so a valid record of any date written after the old
+ *    token is read again. Deletions in the discarded feed cannot be seen:
+ *    [watermark, now] goes to status.deletions_unresolved.
  *  - Expired token: new token first, then a recovery replay from the type's
  *    watermark minus 7 days. The window start and a resume cursor are saved,
  *    so a replay cut by the time box resumes where it stopped; the watermark
@@ -48,8 +54,12 @@ data class DeviceInfo(val model: String, val sdkInt: Int, val appVersionCode: In
  * No checkpoint moves without a 200 for the batch that carries it: an empty
  * changes page or the end of a replay with nothing left to post commits only
  * after a heartbeat is acknowledged, and so does a record skipped as over
- * the contract body limit. Re-sent records are dropped by the server by
- * (record_id, last_modified). Every run posts at least one batch (a
+ * the contract body limit or a 1 ms window Health Connect cannot load
+ * (see replay). A pass that ends on an unexpected error reports it in a
+ * heartbeat and continues only if it moved unfinished work (backfill,
+ * recovery or reconcile) closer to done and some is still open, or retries
+ * if that heartbeat was lost to the network or a 5xx. Re-sent records are
+ * dropped by the server by (record_id, last_modified). Every run posts at least one batch (a
  * heartbeat if nothing else), so the server can tell "needs a hand step"
  * from "phone silent".
  *
@@ -77,6 +87,11 @@ class HealthSyncEngine(
     private lateinit var deadline: Instant
     private var postedAny = false
     private var skipped = 0
+    /** Minimal time windows skipped because Health Connect could not load a record in them. */
+    private var unreadable = 0
+    private var unreadableMessage = ""
+    /** Types whose changes feed could not be loaded this pass (backfill reopened from the epoch). */
+    private val feedUnreadable = linkedSetOf<String>()
     /** Records acknowledged this pass; persisted only after a checkpoint save, see persistPosted. */
     private var postedRecords = 0
     private var persistedPosted = 0
@@ -97,6 +112,9 @@ class HealthSyncEngine(
         deadline = started.plus(timeBox)
         postedAny = false
         skipped = 0
+        unreadable = 0
+        unreadableMessage = ""
+        feedUnreadable.clear()
         postedRecords = 0
         persistedPosted = 0
         runNote = null
@@ -115,7 +133,9 @@ class HealthSyncEngine(
             ts.upsertsUnresolved?.let { upsertsUnresolved[t.wire] = it }
         }
 
+        var startCheckpoints: List<Any?>? = null
         val outcome = try {
+            startCheckpoints = checkpoints()
             runInner()
         } catch (e: CancellationException) {
             throw e
@@ -130,11 +150,69 @@ class HealthSyncEngine(
         } catch (e: SecurityException) {
             permissionRefused(e)
         } catch (e: Exception) {
-            state.setLastError("${e.javaClass.simpleName}: ${e.message ?: ""}".trim())
-            SyncOutcome.FAILED
+            errorPass(e, startCheckpoints)
         }
         persistPosted()
         return outcome
+    }
+
+    /**
+     * The checkpoints of unfinished work (backfill, recovery replay,
+     * reconcile run): a pass that ends on an error after moving one of them
+     * asks for a continuation. Watermarks and changes tokens are left out on
+     * purpose: a quiet type's empty changes page moves them every pass, which
+     * brings no failed work closer to done. A pass failing at the same spot
+     * again moves none of these, so continuations cannot loop.
+     */
+    private suspend fun checkpoints(): List<Any?> =
+        HcType.entries.map { t ->
+            state.typeSync(t).let {
+                listOf(it.backfillDone, it.backfillCursorMs, it.recoveryFromMs, it.recoveryCursorMs)
+            }
+        } + listOf(
+            state.reconcileRun()?.let { listOf(it.fromMs, it.toMs, it.cursorType, it.cursorMs, it.doneTypes) },
+            state.lastReconcile(),
+        )
+
+    /** Work a continuation could finish: an open reconcile run, backfill or recovery replay. */
+    private suspend fun openWork(): Boolean =
+        state.reconcileRun() != null ||
+            permitted.any { t -> state.typeSync(t).let { !it.backfillDone || it.recoveryFromMs != null } }
+
+    /**
+     * An unexpected error ended the pass: save it on the phone first, report
+     * it to the GPU in a status heartbeat if we can, and continue in a new
+     * pass only if this one moved unfinished work closer to done and some is
+     * still open (the next pass starts again from the saved checkpoints).
+     * Otherwise, a report lost to the network or a 5xx asks for a retry with
+     * backoff; an acknowledged report (or a terminal refusal) ends as FAILED.
+     */
+    private suspend fun errorPass(e: Exception, before: List<Any?>?): SyncOutcome {
+        val note = "${e.javaClass.simpleName}: ${e.message ?: ""}".trim().take(500)
+        runNote = note
+        // Saved before the post: a cancellation during the heartbeat must not lose it.
+        state.setLastError(listOfNotNull(note, skippedNote()).joinToString("; "))
+        // True when the report did not reach the server for a reason worth retrying.
+        var undelivered = false
+        if (baseStatus != null) {
+            try {
+                heartbeat()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (s: Stop) {
+                // Network or 5xx: retry delivery with backoff. A terminal refusal
+                // (401 etc.) would only fail again; the error stays on the phone.
+                undelivered = s.outcome == SyncOutcome.RETRY
+            } catch (ignored: Exception) {
+                // The status post failed too; the error stays on the phone.
+            }
+        }
+        val progressed = before != null && checkpoints() != before
+        return when {
+            progressed && openWork() -> SyncOutcome.CONTINUE
+            undelivered -> SyncOutcome.RETRY
+            else -> SyncOutcome.FAILED
+        }
     }
 
     /**
@@ -226,9 +304,7 @@ class HealthSyncEngine(
         flushDeferred()
         if (!postedAny) heartbeat()
         succeed()
-        val open = state.reconcileRun() != null ||
-            permitted.any { t -> state.typeSync(t).let { !it.backfillDone || it.recoveryFromMs != null } }
-        if (open) SyncOutcome.CONTINUE else SyncOutcome.SUCCESS
+        if (openWork()) SyncOutcome.CONTINUE else SyncOutcome.SUCCESS
     } catch (s: Stop) {
         state.setLastError(s.error)
         s.outcome
@@ -330,7 +406,18 @@ class HealthSyncEngine(
         while (true) {
             checkTime()
             val readAt = clock()
-            val page = source.getChanges(type, token!!)
+            val page = try {
+                source.getChanges(type, token!!)
+            } catch (e: IllegalArgumentException) {
+                // The client cannot load a changed record: the feed is stuck at this
+                // token, and the records it would show may be dated anywhere. Read
+                // the type again from the epoch (the backfill skips the unreadable
+                // window and goes on), under a fresh token taken first.
+                feedUnreadable += type.wire
+                reopenFromEpoch(type)
+                backfill(type)
+                return
+            }
             if (page.tokenExpired) {
                 startRecovery(type)
                 return
@@ -359,6 +446,38 @@ class HealthSyncEngine(
             token = page.nextToken
             if (!page.hasMore) return
         }
+    }
+
+    /**
+     * The changes feed cannot be loaded: take a fresh token first (pending,
+     * promoted when the backfill ends) and reopen the backfill from the
+     * epoch, dropping any recovery window. Every upsert is read again, so no
+     * upsert gap is recorded; deletions in the discarded feed cannot be seen,
+     * so [watermark or last success, now] is reported as a deletions gap.
+     */
+    private suspend fun reopenFromEpoch(type: HcType) {
+        val now = clock()
+        val fresh = source.getChangesToken(type)
+        val ts = state.typeSync(type)
+        val since = ts.watermarkMs?.let { Instant.ofEpochMilli(it) }
+            ?: state.lastSuccess()
+            ?: now.minus(Duration.ofDays(30))
+        val gap = mergeGap(ts.deletionsUnresolved, since, now)
+        state.setTypeSync(
+            type,
+            ts.copy(
+                pendingToken = fresh,
+                pendingTokenAtMs = now.toEpochMilli(),
+                backfillDone = false,
+                backfillCursorMs = null,
+                backfillHistory = null,
+                recoveryFromMs = null,
+                recoveryCursorMs = null,
+                deletionsUnresolved = gap,
+            ),
+        )
+        unresolved[type.wire] = gap
+        backfillDone[type.wire] = false
     }
 
     /** The token expired (or is missing): fix the recovery window, then replay it. */
@@ -407,10 +526,25 @@ class HealthSyncEngine(
     }
 
     /**
-     * Reads [start, end] ascending and posts it; after each acknowledged
-     * batch the cursor moves to the start of its last record. If the final
-     * page posted nothing and [ackEnd], a heartbeat is acknowledged before
-     * the caller commits the end of the replay.
+     * Reads [start, end) ascending (start inclusive, end exclusive, as
+     * TimeRangeFilter.between selects by start time) and posts it; after each
+     * acknowledged batch the cursor moves to the start of its last record.
+     * If the final read posted nothing and [ackEnd], a heartbeat is
+     * acknowledged before the caller commits the end of the replay.
+     *
+     * A read that Health Connect cannot load (the Jetpack client throws
+     * IllegalArgumentException when a stored record fails its own checks,
+     * e.g. a StepsRecord with start == end) does not stop the replay. From
+     * the start of the last record posted (everything before it is
+     * acknowledged), fresh reads gallop forward in windows of 1, 2, 4... ms
+     * until one throws, then halve inside that one, down to a window of
+     * 1 ms that still throws. That window alone is skipped: counted in
+     * last_error, acknowledged in a heartbeat, and only then does the cursor
+     * move to its end; the rest is read as usual. Every window read to its
+     * end moves the cursor to its end (all before it is acknowledged), so a
+     * pass cut by the time box keeps its progress and the next pass gets
+     * closer. Windows are whole milliseconds and never empty, so no read is
+     * made with start >= end (which the filter itself rejects).
      */
     private suspend fun replay(
         type: HcType,
@@ -420,19 +554,99 @@ class HealthSyncEngine(
         ackEnd: Boolean = true,
         cursor: suspend (Long) -> Unit,
     ) {
-        var pageToken: String? = null
-        var lastPagePosted: Boolean
-        do {
-            checkTime()
-            val page = source.readRecords(type, start, end, pageToken, pageSize)
-            postAll(kind, page.records, emptyList()) { posted ->
-                posted.lastOrNull()?.let { r -> cursor(HcTime.parse(r.start).toEpochMilli()) }
-                persistPosted()
+        // The cursor never moves backward (re-posted overlap is deduped by the server).
+        var cursorMs = start.toEpochMilli()
+        val advance: suspend (Long) -> Unit = { ms ->
+            if (ms >= cursorMs) {
+                cursorMs = ms
+                cursor(ms)
             }
-            lastPagePosted = page.records.isNotEmpty()
-            pageToken = page.nextPageToken
-        } while (pageToken != null)
-        if (!lastPagePosted && ackEnd) heartbeat()
+        }
+        // Whether the last thing this replay did was acknowledged by the server.
+        var tailAcked = false
+        val endMs = ceilMillis(end)
+        // Everything before `at` is read and acknowledged (or skipped and acknowledged).
+        var at = start.toEpochMilli()
+        // Gallop width in ms; 0 reads to the end.
+        var step = 0L
+        // Set while halving: a read up to here threw, so a bad record lies in [at, bound).
+        var bound: Long? = null
+        while (at < endMs) {
+            val b = bound
+            val to = when {
+                b != null -> if (b - at <= 1) b else at + (b - at) / 2
+                step == 0L -> endMs
+                else -> minOf(endMs, at + step)
+            }
+            // Start of the last record posted from this window.
+            var resumeMs = at
+            var pageToken: String? = null
+            var failure: IllegalArgumentException? = null
+            do {
+                checkTime()
+                val page = try {
+                    source.readRecords(type, Instant.ofEpochMilli(at), Instant.ofEpochMilli(to), pageToken, pageSize)
+                } catch (e: IllegalArgumentException) {
+                    failure = e
+                    break
+                }
+                postAll(kind, page.records, emptyList()) { posted ->
+                    posted.lastOrNull()?.let { r ->
+                        val ms = HcTime.parse(r.start).toEpochMilli()
+                        if (ms > resumeMs) resumeMs = ms
+                        advance(ms)
+                    }
+                    persistPosted()
+                }
+                tailAcked = page.records.isNotEmpty()
+                pageToken = page.nextPageToken
+            } while (pageToken != null)
+
+            if (failure == null) {
+                if (to < endMs) {
+                    // Read to its end: a pass stopped from here on resumes past it.
+                    advance(to)
+                    persistPosted()
+                }
+                at = to
+                if (b != null) {
+                    if (at >= b) bound = null // the window that threw read fine now: back to galloping
+                } else if (step > 0) {
+                    step = minOf(step * 2, endMs)
+                }
+                continue
+            }
+            if (to - resumeMs <= 1) {
+                // At most 1 ms and it still throws: skip it, once the server has the count.
+                skipUnreadable(failure)
+                advance(to)
+                persistPosted()
+                tailAcked = true
+                at = to
+                bound = null
+                step = 0L
+            } else {
+                at = resumeMs
+                if (b == null && step == 0L) {
+                    step = 1L // a read to the end threw: gallop from the resume point
+                } else {
+                    bound = to
+                }
+            }
+        }
+        if (!tailAcked && ackEnd) heartbeat()
+    }
+
+    /** Counts one unreadable window; the count reaches the server before any cursor moves past it. */
+    private suspend fun skipUnreadable(e: IllegalArgumentException) {
+        unreadable += 1
+        unreadableMessage = (e.message ?: "").take(200)
+        heartbeat()
+    }
+
+    private fun ceilMillis(t: Instant): Long {
+        val ms = t.toEpochMilli()
+        return if (Instant.ofEpochMilli(ms).isBefore(t)) ms + 1 else ms
     }
 
     /**
@@ -604,7 +818,17 @@ class HealthSyncEngine(
         )
 
     private fun skippedNote(): String? =
-        if (skipped > 0) "skipped $skipped record(s) over the ${maxBodyBytes / (1024 * 1024)} MiB body limit" else null
+        listOfNotNull(
+            if (skipped > 0) "skipped $skipped record(s) over the ${maxBodyBytes / (1024 * 1024)} MiB body limit" else null,
+            feedUnreadable.takeIf { it.isNotEmpty() }?.let {
+                "changes feed unreadable for ${it.joinToString(", ")}; re-reading from the epoch"
+            },
+            if (unreadable > 0) {
+                "skipped $unreadable unreadable record window(s) (IllegalArgumentException: $unreadableMessage)"
+            } else {
+                null
+            },
+        ).joinToString("; ").ifEmpty { null }
 
     private fun statusError(): String? =
         listOfNotNull(runNote, priorError, skippedNote()).distinct().joinToString("; ").ifEmpty { null }
