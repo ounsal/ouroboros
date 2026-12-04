@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -72,6 +73,9 @@ interface HealthSyncState {
     suspend fun setReconcileRun(run: ReconcileRun?)
     suspend fun lastError(): String?
     suspend fun setLastError(error: String?)
+    /** Records the server acknowledged in the latest pass (reset to 0 when a pass starts). */
+    suspend fun lastPassPosted(): Int?
+    suspend fun setLastPassPosted(count: Int)
 }
 
 // Its own DataStore file, kept out of cloud backup (see backup rules):
@@ -89,6 +93,7 @@ class HealthSyncPrefs(private val context: Context) : HealthSyncState {
     private val lastReconcileKey = longPreferencesKey("last_reconcile_ms")
     private val lastErrorKey = stringPreferencesKey("last_error")
     private val reconcileRunKey = stringPreferencesKey("reconcile_run")
+    private val lastPassPostedKey = intPreferencesKey("last_pass_posted")
 
     private fun typeKey(t: HcType) = stringPreferencesKey("type_sync_${t.wire}")
 
@@ -97,6 +102,15 @@ class HealthSyncPrefs(private val context: Context) : HealthSyncState {
     val tokenOverride: Flow<String> = store.data.map { it[tokenOverrideKey] ?: "" }
     val lastSuccessFlow: Flow<Instant?> = store.data.map { p -> p[lastSuccessKey]?.let { Instant.ofEpochMilli(it) } }
     val lastErrorFlow: Flow<String?> = store.data.map { it[lastErrorKey] }
+    val lastPassPostedFlow: Flow<Int?> = store.data.map { it[lastPassPostedKey] }
+    /** Every type's saved checkpoint, for the card's progress lines. */
+    val typeSyncFlow: Flow<Map<HcType, TypeSync>> = store.data.map { p ->
+        HcType.entries.associateWith { t ->
+            p[typeKey(t)]?.let { raw ->
+                runCatching { HcJson.decodeFromString(TypeSync.serializer(), raw) }.getOrNull()
+            } ?: TypeSync()
+        }
+    }
 
     suspend fun setUrlOverride(url: String) = putOrRemove(urlOverrideKey, url.trim())
     suspend fun setTokenOverride(token: String) = putOrRemove(tokenOverrideKey, token.trim())
@@ -147,6 +161,11 @@ class HealthSyncPrefs(private val context: Context) : HealthSyncState {
 
     override suspend fun lastError(): String? = store.data.first()[lastErrorKey]
     override suspend fun setLastError(error: String?) = putOrRemove(lastErrorKey, error)
+
+    override suspend fun lastPassPosted(): Int? = lastPassPostedFlow.first()
+    override suspend fun setLastPassPosted(count: Int) {
+        store.edit { it[lastPassPostedKey] = count }
+    }
 
     private suspend fun putOrRemove(key: Preferences.Key<String>, value: String?) {
         store.edit { if (value.isNullOrEmpty()) it.remove(key) else it[key] = value }

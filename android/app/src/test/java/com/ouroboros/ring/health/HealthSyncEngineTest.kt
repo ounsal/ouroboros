@@ -1,5 +1,6 @@
 package com.ouroboros.ring.health
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -95,6 +96,11 @@ class HealthSyncEngineTest {
         var reconcile: Instant? = null
         var reconcileRun: ReconcileRun? = null
         var error: String? = null
+        var passPosted: Int? = null
+        /** When set, the first nonzero setLastPassPosted throws this (Android stopping the job there). */
+        var stopOnPassPosted: Exception? = null
+        /** The Steps cursor as saved when stopOnPassPosted fired. */
+        var cursorAtStop: Instant? = null
 
         fun ts(t: HcType) = types[t] ?: TypeSync()
         fun edit(t: HcType, f: (TypeSync) -> TypeSync) { types[t] = f(ts(t)) }
@@ -114,6 +120,15 @@ class HealthSyncEngineTest {
         override suspend fun setReconcileRun(run: ReconcileRun?) { reconcileRun = run }
         override suspend fun lastError() = error
         override suspend fun setLastError(error: String?) { this.error = error }
+        override suspend fun lastPassPosted() = passPosted
+        override suspend fun setLastPassPosted(count: Int) {
+            stopOnPassPosted?.takeIf { count > 0 }?.let {
+                stopOnPassPosted = null
+                cursorAtStop = cursor(HcType.STEPS)
+                throw it
+            }
+            passPosted = count
+        }
     }
 
     // ---- helpers ----
@@ -132,6 +147,7 @@ class HealthSyncEngineTest {
         timeBox: Duration = Duration.ofMinutes(8),
         background: Boolean = false,
         maxBodyBytes: Int = HcContract.MAX_BODY_BYTES,
+        targetRecords: Int = HcContract.TARGET_RECORDS,
     ) = HealthSyncEngine(
         source = source,
         poster = poster,
@@ -139,6 +155,7 @@ class HealthSyncEngineTest {
         device = DeviceInfo("SM-S928U1", 36, 2),
         background = background,
         maxBodyBytes = maxBodyBytes,
+        targetRecords = targetRecords,
         clock = { val n = clockNow; clockNow = clockNow.plus(tick); n },
         newBatchId = { "batch-${++seq}" },
         timeBox = timeBox,
@@ -818,5 +835,176 @@ class HealthSyncEngineTest {
         assertEquals(t1, source.reads.first().second)
         assertTrue(state.done(HcType.STEPS))
         assertEquals("tok-1", state.token(HcType.STEPS))
+    }
+
+    // ---- card fixes 2026-12-04 ----
+
+    @Test
+    fun aStalePermissionErrorIsDroppedOnceReadsAreGranted() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        state.error = "no Health Connect read permission granted"
+        source.records.getValue(HcType.STEPS) += listOf(steps(1, now.minusSeconds(7200)), steps(2, now.minusSeconds(3600)))
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 1).run())
+        assertTrue(poster.accepted.isNotEmpty())
+        assertNull(poster.accepted.first().status.lastError)
+        assertTrue(poster.accepted.all { it.status.lastError == null })
+        assertNull(state.error)
+    }
+
+    @Test
+    fun everyEnginePermissionErrorIsDroppedWithAllGranted() = runTest {
+        for (old in listOf(
+            "no Health Connect read permission granted",
+            "background read not granted; scheduled sync read nothing",
+            "Health Connect refused a read: Caller doesn't have READ_STEPS",
+            "Health Connect is unavailable",
+        )) {
+            poster.accepted.clear()
+            state.error = old
+            steadySteps()
+            source.granted = HcContract.ALL_PERMISSIONS.toSet()
+            assertEquals(SyncOutcome.SUCCESS, engine(background = true).run())
+            assertNull(old, poster.accepted.first().status.lastError)
+            assertNull(old, state.error)
+        }
+    }
+
+    @Test
+    fun aStalePermissionErrorIsDroppedEvenIfThePassIsStopped() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        state.error = "no Health Connect read permission granted"
+        source.records.getValue(HcType.STEPS) += listOf(steps(1, now.minusSeconds(7200)), steps(2, now.minusSeconds(3600)))
+        source.failReadAt = 2
+        source.failWith = CancellationException("stopped by the system")
+        try {
+            engine(pageSize = 1).run()
+            throw AssertionError("expected the cancellation to propagate")
+        } catch (e: CancellationException) {
+            // expected
+        }
+        assertNull(poster.accepted.single().status.lastError)
+        assertNull(state.error)
+    }
+
+    @Test
+    fun otherPriorErrorsStillRideTheRun() = runTest {
+        steadySteps()
+        state.error = "intake server error (503)"
+        assertEquals(SyncOutcome.SUCCESS, engine().run())
+        assertEquals("intake server error (503)", poster.accepted.single().status.lastError)
+        assertNull(state.error)
+    }
+
+    @Test
+    fun aPermissionErrorStaysWhileReadsAreStillRefused() = runTest {
+        steadySteps()
+        state.error = "no Health Connect read permission granted"
+        // Background run without the background grant: nothing is read, the note stands.
+        assertEquals(SyncOutcome.SUCCESS, engine(background = true).run())
+        val err = poster.sent.single().status.lastError!!
+        assertTrue(err.contains("background read not granted"))
+        assertTrue(err.contains("no Health Connect read permission granted"))
+    }
+
+    @Test
+    fun recordsPostedThisPassAreCounted() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        state.passPosted = 99
+        source.records.getValue(HcType.STEPS) += (1..3).map { steps(it, now.minusSeconds(3600L * it)) }
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 2).run())
+        assertEquals(3, state.passPosted)
+
+        // A quiet pass resets the count.
+        assertEquals(SyncOutcome.SUCCESS, engine().run())
+        assertEquals(0, state.passPosted)
+    }
+
+    @Test
+    fun aBackfillStoppedByAndroidResumesFromItsCursor() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        val t1 = now.minusSeconds(3 * 3600)
+        val t2 = now.minusSeconds(2 * 3600)
+        val t3 = now.minusSeconds(3600)
+        source.records.getValue(HcType.STEPS) += listOf(steps(1, t1), steps(2, t2), steps(3, t3))
+        // WorkManager stops the job (onStopJob) after the first chunk was acknowledged.
+        source.failReadAt = 2
+        source.failWith = CancellationException("WorkerWrapper interrupted, reason: 11")
+
+        var cancelled = false
+        try {
+            engine(pageSize = 1).run()
+        } catch (e: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertEquals(listOf("id-1"), poster.accepted.flatMap { b -> b.records.map { it.recordId } })
+        assertEquals(t1, state.cursor(HcType.STEPS))
+        assertEquals("tok-1", state.pending(HcType.STEPS))
+        assertFalse(state.done(HcType.STEPS))
+        assertEquals(1, state.passPosted)
+        val postedFirst = poster.accepted.flatMap { b -> b.records.map { it.recordId } }
+
+        // Next run: from the saved cursor, never from the epoch, same pending token.
+        source.failReadAt = 0
+        source.reads.clear()
+        poster.accepted.clear()
+        assertEquals(SyncOutcome.SUCCESS, engine(pageSize = 1).run())
+        assertEquals(t1, source.reads.first().second)
+        assertTrue(source.reads.none { it.second == Instant.EPOCH })
+        assertEquals(1, source.log.count { it.startsWith("token:Steps") })
+        assertTrue(state.done(HcType.STEPS))
+        assertEquals("tok-1", state.token(HcType.STEPS))
+        val postedSecond = poster.accepted.flatMap { b -> b.records.map { it.recordId } }
+        // The cursor is the start of the last acknowledged record and the re-read
+        // is inclusive, so id-1 is read and posted again (intended overlap: records
+        // sharing that start time are never skipped; the intake dedupes by id).
+        assertEquals(listOf("id-1"), postedFirst)
+        assertEquals(listOf("id-1", "id-2", "id-3"), postedSecond)
+        assertEquals(
+            listOf(
+                "read:Steps:${HcTime.format(t1)}:-",
+                "read:Steps:${HcTime.format(t1)}:1",
+                "read:Steps:${HcTime.format(t1)}:2",
+            ),
+            source.log.filter { it.startsWith("read:") }.drop(2),
+        )
+    }
+
+    @Test
+    fun aStopRightAfterAnAckFindsTheCursorAlreadySaved() = runTest {
+        source.granted = setOf("READ_STEPS")
+        state.reconcile = now
+        val t1 = now.minusSeconds(3 * 3600)
+        val t2 = now.minusSeconds(2 * 3600)
+        val t3 = now.minusSeconds(3600)
+        source.records.getValue(HcType.STEPS) += listOf(steps(1, t1), steps(2, t2), steps(3, t3))
+        // Android stops the job at the first state write after the first chunk
+        // (id-1, id-2) is acknowledged: that write must come after the cursor save.
+        state.stopOnPassPosted = CancellationException("WorkerWrapper interrupted, reason: 11")
+
+        var cancelled = false
+        try {
+            engine(targetRecords = 2).run()
+        } catch (e: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertEquals(listOf("id-1", "id-2"), poster.accepted.flatMap { b -> b.records.map { it.recordId } })
+        assertEquals(t2, state.cursorAtStop)
+        assertEquals(t2, state.cursor(HcType.STEPS))
+        assertFalse(state.done(HcType.STEPS))
+
+        // Next run resumes at the cursor: id-1 is not posted again (id-2 is the boundary overlap).
+        poster.accepted.clear()
+        source.reads.clear()
+        assertEquals(SyncOutcome.SUCCESS, engine(targetRecords = 2).run())
+        assertEquals(t2, source.reads.single().second)
+        assertEquals(listOf("id-2", "id-3"), poster.accepted.flatMap { b -> b.records.map { it.recordId } })
+        assertTrue(state.done(HcType.STEPS))
+        assertEquals(2, state.passPosted)
     }
 }

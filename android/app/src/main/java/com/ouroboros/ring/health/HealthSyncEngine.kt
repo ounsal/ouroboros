@@ -77,6 +77,9 @@ class HealthSyncEngine(
     private lateinit var deadline: Instant
     private var postedAny = false
     private var skipped = 0
+    /** Records acknowledged this pass; persisted only after a checkpoint save, see persistPosted. */
+    private var postedRecords = 0
+    private var persistedPosted = 0
     private var priorError: String? = null
     private var runNote: String? = null
     private var baseStatus: HcStatus? = null
@@ -94,6 +97,8 @@ class HealthSyncEngine(
         deadline = started.plus(timeBox)
         postedAny = false
         skipped = 0
+        postedRecords = 0
+        persistedPosted = 0
         runNote = null
         baseStatus = null
         priorError = state.lastError()
@@ -102,6 +107,7 @@ class HealthSyncEngine(
         unresolved.clear()
         upsertsUnresolved.clear()
         deferred.clear()
+        state.setLastPassPosted(0)
         for (t in HcType.entries) {
             val ts = state.typeSync(t)
             backfillDone[t.wire] = ts.backfillDone
@@ -109,7 +115,7 @@ class HealthSyncEngine(
             ts.upsertsUnresolved?.let { upsertsUnresolved[t.wire] = it }
         }
 
-        return try {
+        val outcome = try {
             runInner()
         } catch (e: CancellationException) {
             throw e
@@ -127,6 +133,20 @@ class HealthSyncEngine(
             state.setLastError("${e.javaClass.simpleName}: ${e.message ?: ""}".trim())
             SyncOutcome.FAILED
         }
+        persistPosted()
+        return outcome
+    }
+
+    /**
+     * Stores the posted-record count for the Settings card. Called only after
+     * a checkpoint (cursor or token) is saved and at the end of the run, never
+     * between an acknowledged post and its checkpoint: a stop there would
+     * resume from the older checkpoint and repost the acknowledged chunk.
+     */
+    private suspend fun persistPosted() {
+        if (postedRecords == persistedPosted) return
+        state.setLastPassPosted(postedRecords)
+        persistedPosted = postedRecords
     }
 
     private suspend fun runInner(): SyncOutcome {
@@ -176,6 +196,12 @@ class HealthSyncEngine(
             heartbeat()
             state.setLastError(note)
             return SyncOutcome.SUCCESS
+        }
+        // Reads are granted now: a permission error left by an earlier run is
+        // stale and must not ride this run's posts (nor stay on the phone).
+        if (isPermissionError(priorError)) {
+            priorError = null
+            state.setLastError(null)
         }
 
         // 2-4. Per type: backfill, or changes (with expired-token recovery).
@@ -329,6 +355,7 @@ class HealthSyncEngine(
                 postAll(HcContract.KIND_CHANGES, page.upserts, page.deletions) {}
             }
             commit()
+            persistPosted()
             token = page.nextToken
             if (!page.hasMore) return
         }
@@ -400,6 +427,7 @@ class HealthSyncEngine(
             val page = source.readRecords(type, start, end, pageToken, pageSize)
             postAll(kind, page.records, emptyList()) { posted ->
                 posted.lastOrNull()?.let { r -> cursor(HcTime.parse(r.start).toEpochMilli()) }
+                persistPosted()
             }
             lastPagePosted = page.records.isNotEmpty()
             pageToken = page.nextPageToken
@@ -513,7 +541,11 @@ class HealthSyncEngine(
             return
         }
         when (val r = poster.post(body)) {
-            is PostResult.Ok -> postedAny = true
+            is PostResult.Ok -> {
+                postedAny = true
+                // In memory only: no suspension point between the ack and the checkpoint.
+                postedRecords += records.size
+            }
             is PostResult.TooLarge ->
                 if (items <= 1) {
                     // Under our limit but still refused: not posted, so nothing advances past it.
@@ -578,6 +610,18 @@ class HealthSyncEngine(
         listOfNotNull(runNote, priorError, skippedNote()).distinct().joinToString("; ").ifEmpty { null }
 
     companion object {
+        /**
+         * The permission and availability errors this engine writes itself;
+         * a run that finds reads granted drops them from the prior error.
+         */
+        fun isPermissionError(error: String?): Boolean {
+            if (error == null) return false
+            return error == "no Health Connect read permission granted" ||
+                error.startsWith("background read not granted;") ||
+                error.startsWith("Health Connect refused a read:") ||
+                error.startsWith("Health Connect is ")
+        }
+
         /** Merges an expiry gap into the stored "from/to" span (earliest from, latest to). */
         fun mergeGap(existing: String?, from: Instant, to: Instant): String {
             var f = from

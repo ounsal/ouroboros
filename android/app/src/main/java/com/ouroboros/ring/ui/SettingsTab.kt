@@ -9,6 +9,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.health.connect.client.PermissionController
 import com.ouroboros.ring.BuildConfig
 import com.ouroboros.ring.health.HcContract
+import com.ouroboros.ring.health.HealthCardState
 import com.ouroboros.ring.health.HealthConnectSource
 import com.ouroboros.ring.health.HealthSyncPrefs
 import com.ouroboros.ring.health.HealthSyncScheduler
@@ -398,8 +399,10 @@ private fun agoLong(millis: Long): String {
 }
 
 /**
- * Health Connect reader: SDK status, permissions out of 12, Grant, the
- * intake URL and masked token overrides, last sync, last error, Sync now.
+ * Health Connect reader: SDK status, permissions out of 12 (Grant only
+ * while one is missing), backfill progress per type, records posted this
+ * pass, last sync, last error, Sync now, and the intake URL and masked
+ * token overrides.
  */
 @Composable
 private fun HealthConnectSection() {
@@ -411,6 +414,8 @@ private fun HealthConnectSection() {
     val urlOverride by hcPrefs.urlOverride.collectAsState(initial = "")
     val tokenOverride by hcPrefs.tokenOverride.collectAsState(initial = "")
     val running by remember { HealthSyncScheduler.running(context) }.collectAsState(initial = false)
+    val typeSync by hcPrefs.typeSyncFlow.collectAsState(initial = emptyMap())
+    val lastPassPosted by hcPrefs.lastPassPostedFlow.collectAsState(initial = null)
 
     var refresh by remember { mutableStateOf(0) }
     var sdk by remember { mutableStateOf(HcContract.SDK_UNAVAILABLE) }
@@ -436,11 +441,10 @@ private fun HealthConnectSection() {
         PermissionController.createRequestPermissionResultContract(),
     ) { _ ->
         refresh++
-        HealthSyncScheduler.syncNow(context)
+        scope.launch { HealthSyncScheduler.syncNow(context) }
     }
 
-    val grantedCount = HcContract.ALL_PERMISSIONS.count { it in granted }
-    val total = HcContract.ALL_PERMISSIONS.size
+    val grantView = HealthCardState.grantView(granted, bgAvailable, histAvailable)
 
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -454,8 +458,8 @@ private fun HealthConnectSection() {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Text("Permissions granted: $grantedCount of $total", style = MaterialTheme.typography.bodyMedium)
-            if (sdk == HcContract.SDK_AVAILABLE) {
+            Text(grantView.line, style = MaterialTheme.typography.bodyMedium)
+            if (sdk == HcContract.SDK_AVAILABLE && grantView.showGrantButton) {
                 OutlinedButton(
                     onClick = {
                         launcher.launch(HealthConnectSource.permissionsToRequest(bgAvailable, histAvailable))
@@ -488,8 +492,22 @@ private fun HealthConnectSection() {
             lastError?.let {
                 Text("Last error: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
+            if (sdk == HcContract.SDK_AVAILABLE) {
+                HealthCardState.postedLine(lastPassPosted, running)?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    HealthCardState.progressLines(typeSync, granted).forEach { line ->
+                        Text(
+                            line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
             OutlinedButton(
-                onClick = { HealthSyncScheduler.syncNow(context) },
+                onClick = { scope.launch { HealthSyncScheduler.syncNow(context) } },
                 enabled = !running,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(if (running) "Syncing..." else "Sync now") }
