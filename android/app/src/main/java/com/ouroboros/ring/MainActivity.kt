@@ -30,6 +30,7 @@ import com.ouroboros.ring.journal.OnboardingScreen
 import com.ouroboros.ring.prefs.RingPreferences
 import com.ouroboros.ring.readout.GemmaInference
 import com.ouroboros.ring.sync.SyncService
+import com.ouroboros.ring.train.TrainTab
 import com.ouroboros.ring.ui.AppTab
 import com.ouroboros.ring.ui.PairingScreen
 import com.ouroboros.ring.ui.PatternsTab
@@ -183,6 +184,7 @@ private fun MainScaffold(
                     onStartJournal = onStartJournal,
                     onStartExercise = onStartExercise,
                 )
+                AppTab.Train -> TrainTab()
                 AppTab.Talk -> TalkTab(onStartJournal = onStartJournal)
                 AppTab.Patterns -> PatternsTab()
                 AppTab.Settings -> SettingsTab(

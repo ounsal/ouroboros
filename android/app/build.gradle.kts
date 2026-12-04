@@ -17,8 +17,8 @@ android {
         applicationId = "com.ouroboros.ring"
         minSdk = 28
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -102,6 +102,8 @@ dependencies {
     // Health Connect reader
     implementation(libs.androidx.health.connect.client)
     implementation(libs.androidx.work.runtime.ktx)
+    // Train tab: exercise demo videos
+    implementation(libs.android.youtube.player.core)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

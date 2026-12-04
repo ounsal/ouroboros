@@ -42,6 +42,11 @@ object SpeechIn {
     fun listen(
         context: Context,
         languageTag: String = Locale.getDefault().toLanguageTag(),
+        /**
+         * Short utterances (one set between sets): skip the three journal
+         * silence extras so the recognizer ends on its default short pause.
+         */
+        shortUtterance: Boolean = false,
     ): Flow<SpeechEvent> = callbackFlow {
         val app = context.applicationContext
         val mainHandler = Handler(Looper.getMainLooper())
@@ -58,9 +63,11 @@ object SpeechIn {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15_000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3_000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2_500L)
+            if (!shortUtterance) {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15_000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3_000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2_500L)
+            }
         }
 
         val listener = object : RecognitionListener {

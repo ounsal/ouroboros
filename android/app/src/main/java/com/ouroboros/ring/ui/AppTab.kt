@@ -21,6 +21,7 @@ import com.ouroboros.ring.R
  */
 enum class AppTab(val label: String) {
     Today("Today"),
+    Train("Train"),
     Talk("Talk"),
     Patterns("Patterns"),
     Settings("Settings"),
@@ -41,6 +42,12 @@ fun TabIcon(tab: AppTab, selected: Boolean) {
             contentDescription = tab.label,
             modifier = Modifier.size(22.dp),
             colorFilter = ColorFilter.tint(tint),
+        )
+        AppTab.Train -> Icon(
+            painter = painterResource(R.drawable.ic_tab_train),
+            contentDescription = tab.label,
+            tint = tint,
+            modifier = Modifier.size(22.dp),
         )
         AppTab.Talk -> Icon(
             painter = painterResource(R.drawable.ic_tab_talk),

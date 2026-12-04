@@ -286,8 +286,8 @@ object JournalParser {
         append("OUTPUT:")
     }
 
-    /** Extract the first balanced {...} block from [text]. */
-    private fun extractFirstJson(text: String): String? {
+    /** Extract the first balanced {...} block from [text]. Also used by train/SetParser. */
+    internal fun extractFirstJson(text: String): String? {
         val start = text.indexOf('{')
         if (start < 0) return null
         var depth = 0
