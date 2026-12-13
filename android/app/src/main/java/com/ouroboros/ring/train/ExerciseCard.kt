@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -129,6 +130,9 @@ fun ExerciseCard(
     canLog: Boolean,
     videoRejected: Boolean,
     onBack: () -> Unit,
+    suggestion: SetValues?,
+    listening: Boolean,
+    onDone: () -> Unit,
     onMic: () -> Unit,
     onTap: () -> Unit,
     onRejectVideo: () -> Unit,
@@ -148,6 +152,25 @@ fun ExerciseCard(
         TextButton(onClick = onBack) { Text("< Back") }
         Text(ex.name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
         Text(targetLine(ex), style = MaterialTheme.typography.bodyLarge)
+        if (canLog && suggestion != null) {
+            // The next set, prefilled: one tap on Done or "done" / "record" by voice logs it as shown.
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Next: set ${suggestion.setIndex}", style = MaterialTheme.typography.titleMedium)
+                    Text(suggestionLine(suggestion, ex), style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold)
+                    Button(onClick = onDone, modifier = Modifier.fillMaxWidth().height(56.dp)) { Text("Done") }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onTap, modifier = Modifier.weight(1f)) { Text("Edit") }
+                        OutlinedButton(onClick = onMic, modifier = Modifier.weight(1f)) {
+                            Text(if (listening) "Listening..." else "Voice")
+                        }
+                    }
+                    Text("Say \"done\" or \"record\" to log it as shown, or say the set: \"25 pounds, 8 reps, 3 left\".",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                }
+            }
+        }
         ex.target?.reason?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -185,13 +208,6 @@ fun ExerciseCard(
         }
         if (videoId != null && !videoRejected && ex.video.state != "waiting") {
             TextButton(onClick = onRejectVideo) { Text("Not this video") }
-        }
-
-        if (canLog) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onMic, modifier = Modifier.weight(1f)) { Text("Log by voice") }
-                OutlinedButton(onClick = onTap, modifier = Modifier.weight(1f)) { Text("Log by tap") }
-            }
         }
 
         if (loggedToday.isNotEmpty()) {

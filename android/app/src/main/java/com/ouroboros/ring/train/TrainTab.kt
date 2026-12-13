@@ -145,21 +145,13 @@ fun TrainTab() {
         }
     }
 
-    /** Values for tap entry: the open exercise, its next set, last load and unit, the target reps. */
-    fun tapValues(open: String?): SetValues {
-        val ex = exercises.firstOrNull { it.id == open }
-        val done = open?.let { loggedFor(it) }.orEmpty()
-        val last = done.maxByOrNull { it.setIndex } ?: ex?.last?.maxByOrNull { it.setIndex }
-        return SetValues(
-            exerciseId = ex?.id,
-            setIndex = TrainRepo.nextSetIndex(done),
-            loadValue = last?.loadValue ?: ex?.target?.displayLoad ?: ex?.target?.loadKg ?: if (ex?.isBodyweight == true) 0.0 else null,
-            unit = last?.unit ?: ex?.target?.displayUnit ?: "kg",
-            reps = if (ex?.isDistance == true) null else last?.reps ?: ex?.target?.repMax ?: ex?.repMax,
-            distanceM = if (ex?.isDistance == true) last?.distanceM ?: ex.target?.distanceM ?: ex.distanceM else null,
-            rir = null,
-        )
-    }
+    /**
+     * The suggested next set, prefilled everywhere (Done, tap entry, voice "done"): today's last set
+     * when one is logged (he already chose the load), else the program's target (load from the
+     * progression rule, top of the rep range, the week's lowest RIR), else last time's set.
+     */
+    fun tapValues(open: String?): SetValues = suggestedSet(exercises.firstOrNull { it.id == open },
+        open?.let { loggedFor(it) }.orEmpty())
 
     /** Show what a held transcript became (VoiceIntake). */
     fun show(o: VoiceIntake.Outcome) {
@@ -215,7 +207,7 @@ fun TrainTab() {
      * recognition returns, before any parsing and even if the tab is leaving
      * (NonCancellable); [onHeld] then parses it.
      */
-    fun listenOnce(onHeld: (HeldTranscript) -> Unit, onFail: (String) -> Unit) {
+    fun listenOnce(onHeld: (HeldTranscript) -> Unit, onFail: (String) -> Unit, onCommand: ((String) -> String?)? = null) {
         if (!SpeechIn.isAvailable(context)) { onFail("No speech recognizer on this phone"); return }
         listenJob?.cancel()
         listenJob = scope.launch {
@@ -233,17 +225,14 @@ fun TrainTab() {
             }
             listening = false
             val t = text?.trim()
-            if (!t.isNullOrEmpty()) {
+            val said = if (t.isNullOrEmpty()) null else onCommand?.invoke(t)
+            if (said != null) {
+                message = said
+            } else if (!t.isNullOrEmpty()) {
                 val held = withContext(NonCancellable) { intake.hold(t, LocalDate.now().toString()) }
                 onHeld(held)
             } else onFail(err ?: "Nothing heard")
         }
-    }
-
-    fun startVoice() = withMic {
-        message = null
-        listenOnce(onHeld = { processHeld(it, openId) },
-            onFail = { openTapEntry("Did not hear a set ($it). Enter it by tap.") })
     }
 
     fun sayAgain() = withMic {
@@ -287,6 +276,53 @@ fun TrainTab() {
         rest = RestCue.start(ex.restS, ex.name)
     }
 
+    /** Log the suggested next set as it stands: one tap on Done, or "done" / "record" by voice. */
+    fun logSuggested(id: String): Boolean {
+        val ex = exercises.firstOrNull { it.id == id } ?: return false
+        val v = tapValues(id)
+        if (SetRules.problems(v, ex.isDistance).isNotEmpty()) return false
+        draft = ConfirmDraft(v)
+        accept()
+        message = "Logged set ${v.setIndex}: " + suggestionLine(v, ex)
+        offerTap = false
+        return true
+    }
+
+    /**
+     * A short command said into the mic, handled before the set parser: "done" or "record" logs the
+     * open exercise's suggested set; on the list it closes the first open item (warm-up on a session
+     * day, then the stretch). Returns the message to show, or null when it is not a command.
+     */
+    fun command(transcript: String): String? {
+        val kind = VoiceCommand.of(transcript) ?: return null
+        val open = openId
+        if (open != null && exercises.any { it.id == open }) {
+            if (kind != VoiceCommand.DONE) return null
+            return if (logSuggested(open)) message else "Heard \"$transcript\". The suggested set is incomplete; use Edit."
+        }
+        val list = view?.today ?: return null
+        fun closed(item: String) = pendingEvents.any { it.kind == "done" && it.item == item } ||
+            list.daily.firstOrNull { it.item == item }?.status == "done"
+        val item = when (kind) {
+            VoiceCommand.STRETCH -> "stretch"
+            VoiceCommand.WARMUP -> "warmup"
+            VoiceCommand.DONE -> when {
+                list.isSession && list.warmup.isNotEmpty() && !closed("warmup") -> "warmup"
+                list.daily.any { it.item == "stretch" } && !closed("stretch") -> "stretch"
+                else -> null
+            }
+        } ?: return "Heard \"$transcript\". Nothing open to close; open an exercise to log its set."
+        store(listOf(OutboxLine.of(event("done", item, "voice", text = transcript))))
+        return "Heard \"$transcript\": " + (if (item == "warmup") "warm-up" else item) + " done."
+    }
+
+    fun startVoice() = withMic {
+        message = null
+        listenOnce(onHeld = { processHeld(it, openId) },
+            onFail = { openTapEntry("Did not hear a set ($it). Enter it by tap.") },
+            onCommand = { command(it) })
+    }
+
     fun cancel() {
         val d = draft ?: return
         val rows = d.attempts.map { it.row("discarded") } + d.notes.map { it.row("note") }
@@ -304,7 +340,10 @@ fun TrainTab() {
                         canLog = exercises.any { it.id == openEx.id },
                         videoRejected = openEx.id in rejectedVideos,
                         onBack = { openId = null },
-                        onMic = { startVoice() },
+                        suggestion = if (exercises.any { it.id == openEx.id }) tapValues(openEx.id) else null,
+                        listening = listening,
+                        onDone = { if (!logSuggested(openEx.id)) openTapEntry("The suggested set is incomplete. Fill it in.") },
+                        onMic = { if (listening) { listenJob?.cancel(); listening = false } else startVoice() },
                         onTap = { openTapEntry() },
                         onRejectVideo = {
                             store(listOf(OutboxLine.of(event("video_rejected", null, "tap", exerciseId = openEx.id))))
@@ -503,13 +542,9 @@ private fun TodayList(
                     if (vid != null && online && !stretchFailed && status("stretch") != "done") {
                         YouTubeDemo(vid, onError = onStretchFailed, onEnded = onStretchEnded)
                     }
-                    when {
-                        status("stretch") == "done" -> Text("Done", color = MaterialTheme.colorScheme.primary)
-                        stretchEnded || vid == null || !online || stretchFailed ->
-                            Button(onClick = { onDone("stretch") }) { Text("Done") }
-                        else -> Text("Done appears when the video ends, or say \"stretching done\".",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    // Done any time, not only after the video ends (his feedback 2026-12-13).
+                    if (status("stretch") == "done") Text("Done", color = MaterialTheme.colorScheme.primary)
+                    else Button(onClick = { onDone("stretch") }) { Text("Done") }
                 }
             }
         }

@@ -19,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -90,6 +91,9 @@ fun AppRoot() {
     val pairedName by prefs.pairedName.collectAsState(initial = null)
     val onboarded by prefs.onboarded.collectAsState(initial = false)
     val withoutRing by prefs.withoutRing.collectAsState(initial = false)
+    // The open tab survives rotation, leaving the app and the overlays below (he was sent back to
+    // Today on every rotation, 2026-12-13). Kept above every early return so its slot never moves.
+    var selectedTab by rememberSaveable { mutableStateOf(AppTab.Today) }
 
     // Tiny gate so the pairing/onboarding screens don't flash for returning
     // users while DataStore is loading on first composition.
@@ -139,6 +143,8 @@ fun AppRoot() {
             onStartExercise = { activeExercise = it },
             onStartJournal = { activeJournal = true },
             onOpenProfile = { activeProfile = true },
+            selectedTab = selectedTab,
+            onSelectTab = { selectedTab = it },
         )
     }
 }
@@ -152,8 +158,9 @@ private fun MainScaffold(
     onStartExercise: (ExerciseScript) -> Unit,
     onStartJournal: () -> Unit,
     onOpenProfile: () -> Unit,
+    selectedTab: AppTab,
+    onSelectTab: (AppTab) -> Unit,
 ) {
-    var selectedTab by remember { mutableStateOf(AppTab.Today) }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -163,7 +170,7 @@ private fun MainScaffold(
                     val selected = tab == selectedTab
                     NavigationBarItem(
                         selected = selected,
-                        onClick = { selectedTab = tab },
+                        onClick = { onSelectTab(tab) },
                         icon = { TabIcon(tab, selected) },
                         label = { Text(tab.label) },
                         colors = NavigationBarItemDefaults.colors(
