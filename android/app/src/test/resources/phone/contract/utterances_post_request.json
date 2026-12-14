@@ -1,0 +1,11 @@
+{"schema": "phone-utterances/1",
+ "records": [
+   {"schema": "phone-utterance/1", "utterance_id": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "rev": 1,
+    "at": "2026-12-14T07:50:00-05:00", "local_date": "2026-12-14", "test": true, "app": {"version_code": 7},
+    "screen": {"tab": "capture", "detail": null}, "kind": "short", "audio": null, "audio_reason": "recognizer_only",
+    "transcript": {"text": "smoke", "source": "device", "recognizer": "android-on-device", "language": "en-US"},
+    "route": {"router": "none", "model": null, "prompt_sha": null, "output": null, "raw": null, "latency_ms": 0, "mode": "ask"},
+    "calls": [], "final": null, "correction": {"kind": "none", "at": null, "from": null},
+    "filed": {"state": "pending", "via": "none", "ref": null, "door_call_id": null, "error": null, "at": null},
+    "shown": false}
+ ]}

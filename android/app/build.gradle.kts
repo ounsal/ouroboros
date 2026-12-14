@@ -17,10 +17,17 @@ android {
         applicationId = "com.ouroboros.ring"
         minSdk = 28
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // The phone's door agent (BIG BRAIN app): MCP endpoint and bearer of
+        // the enrolled phone-oltac token. Passed only as Gradle properties
+        // (ORG_GRADLE_PROJECT_doorUrl / ORG_GRADLE_PROJECT_doorToken) by the
+        // APK build; empty by default. Never commit real values.
+        buildConfigField("String", "DOOR_URL", buildConfigString(gradleProp("doorUrl")))
+        buildConfigField("String", "DOOR_TOKEN", buildConfigString(gradleProp("doorToken")))
 
         // Health Connect intake endpoint and bearer token. Passed at build
         // time as Gradle properties (ORG_GRADLE_PROJECT_hcIntakeUrl /

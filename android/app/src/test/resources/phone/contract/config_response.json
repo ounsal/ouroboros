@@ -1,0 +1,19 @@
+{
+  "schema": "phone-config/1",
+  "generated_at": "2026-12-14T07:40:00-05:00",
+  "thresholds": {"auto": 0.8, "tap": 0.5},
+  "undo_window_s": 10,
+  "dictation_min_s": 20,
+  "chunk_bytes": 1048576,
+  "max_audio_bytes": 1073741824,
+  "destinations": {
+    "health_set": {"mode": "auto"}, "health_day": {"mode": "auto"}, "health_note": {"mode": "tap"},
+    "task": {"mode": "auto"}, "project_note": {"mode": "auto"}, "project_dictation": {"mode": "auto"},
+    "floor_action": {"mode": "auto"}
+  },
+  "projects_rev": "5d41402abc4b",
+  "projects": [
+    {"project_id": "bigbrain", "name": "BIG BRAIN", "aliases": ["big brain", "the brain"]},
+    {"project_id": "pusula", "name": "Pusula", "aliases": ["pusula"]}
+  ]
+}

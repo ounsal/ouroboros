@@ -41,6 +41,8 @@ data class ConfirmDraft(
     val message: String? = null,
     val setId: String? = null,
     val localDate: String? = null,
+    /** The utterance id of the routed set whose own card this is (round 3, finding 3); null for the tab's own draft. */
+    val routeId: String? = null,
 ) {
     val original: SetValues? get() = (attempts.firstOrNull()?.result as? SetGrammar.Result.SetEntry)?.values
     val entry: String get() = if (attempts.isEmpty()) "tap" else "voice"

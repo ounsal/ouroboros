@@ -26,12 +26,15 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,6 +44,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.ouroboros.ring.audio.SpeechOut
+import com.ouroboros.ring.capture.CaptureController
+import com.ouroboros.ring.capture.CaptureEvent
+import com.ouroboros.ring.capture.MicState
+import com.ouroboros.ring.capture.ScreenVoices
+import com.ouroboros.ring.capture.TrainScreenVoice
+import com.ouroboros.ring.capture.TrainVoiceState
 import com.ouroboros.ring.journal.SpeechEvent
 import com.ouroboros.ring.journal.SpeechIn
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +64,14 @@ import java.time.LocalDate
  * the warm-up, each exercise with its targets, steps, walks and the
  * stretch item, and one mic button. An exercise card opens inside the tab
  * with its own back handler, so AppRoot keeps no overlay state for it.
+ *
+ * BIG BRAIN app (plan bigbrain-app, D10): the mic button is the app's one
+ * mic (CaptureController). While composed the tab registers its screen
+ * handler (TrainScreenVoice: the one-word commands, then SetGrammar), so a
+ * complete set files with the route card's 10-second undo through the same
+ * TrainRepo write Accept makes, a day item closes, an incomplete set opens
+ * the confirm card here, and anything else goes to the router, never to a
+ * silent note. Say again on an open confirm card keeps its own recognizer.
  */
 @Composable
 fun TrainTab() {
@@ -63,6 +80,8 @@ fun TrainTab() {
     val repo = remember { TrainSyncWorker.repo(context) }
     val parser = remember { SetParser(GemmaSetLlm.orNull(context)) }
     val intake = remember { VoiceIntake(repo, parser) }
+    val capture = remember { CaptureController.get(context) }
+    val micState by capture.state.collectAsState()
 
     var view by remember { mutableStateOf<TodayView?>(null) }
     var pending by remember { mutableStateOf<List<OutboxLine>>(emptyList()) }
@@ -73,7 +92,8 @@ fun TrainTab() {
 
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf<ConfirmDraft?>(null) }
-    var listening by remember { mutableStateOf(false) }
+    var sayingAgain by remember { mutableStateOf(false) }
+    val listening = sayingAgain || micState is MicState.Listening || micState is MicState.Dictating
     var listenJob by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var offerTap by remember { mutableStateOf(false) }
@@ -180,6 +200,35 @@ fun TrainTab() {
         scope.launch { intake.process(h, grammarContext(ctxOpen), openId)?.let { show(it) } }
     }
 
+    /** Read a say-again held on the own card of the set [routeId] routed into that card only (round 3, finding 3). */
+    fun processRouteHeld(routeId: String, h: HeldTranscript, ctxOpen: String?) {
+        scope.launch {
+            val o = intake.processOnRoute(routeId, h, grammarContext(ctxOpen)) ?: return@launch
+            if (draft?.routeId == routeId) draft = o.record.toDraft(routeId).copy(message = o.message)
+        }
+    }
+
+    /** The tab's own card (VoiceIntake), when one is open on disk: shown again after a routed set's card closes. */
+    suspend fun ownDraft(): ConfirmDraft? =
+        withContext(Dispatchers.IO) { repo.openDraft() }?.takeIf { it.hasCard }?.toDraft()
+
+    /**
+     * Show the own card of the set [uid] routed, rebuilt from its record when
+     * it went missing; a say-again held on it but not read yet (the tab went
+     * away mid-parse) is read now.
+     */
+    suspend fun openRouteCard(uid: String) {
+        val saved = capture.setCardDraft(uid)
+        if (saved == null) {
+            capture.setCardClosed(uid)
+            if (draft?.routeId == uid) draft = ownDraft()
+            return
+        }
+        offerTap = false
+        draft = saved.toDraft(uid)
+        saved.held.forEach { processRouteHeld(uid, it, saved.values.exerciseId ?: openId) }
+    }
+
     // Transcripts held on disk but not parsed (the tab went away mid-parse) are parsed once the plan is loaded.
     LaunchedEffect(view != null) {
         if (view == null || resumed) return@LaunchedEffect
@@ -207,11 +256,16 @@ fun TrainTab() {
      * recognition returns, before any parsing and even if the tab is leaving
      * (NonCancellable); [onHeld] then parses it.
      */
-    fun listenOnce(onHeld: (HeldTranscript) -> Unit, onFail: (String) -> Unit, onCommand: ((String) -> String?)? = null) {
+    fun listenOnce(
+        onHeld: (HeldTranscript) -> Unit,
+        onFail: (String) -> Unit,
+        hold: suspend (String) -> HeldTranscript? = { intake.hold(it, LocalDate.now().toString()) },
+    ) {
         if (!SpeechIn.isAvailable(context)) { onFail("No speech recognizer on this phone"); return }
+        if (capture.listening) { onFail("The mic is busy"); return }
         listenJob?.cancel()
         listenJob = scope.launch {
-            listening = true
+            sayingAgain = true
             var text: String? = null
             var partial = ""
             var err: String? = null
@@ -223,32 +277,39 @@ fun TrainTab() {
                     else -> Unit
                 }
             }
-            listening = false
+            sayingAgain = false
             val t = text?.trim()
-            val said = if (t.isNullOrEmpty()) null else onCommand?.invoke(t)
-            if (said != null) {
-                message = said
-            } else if (!t.isNullOrEmpty()) {
-                val held = withContext(NonCancellable) { intake.hold(t, LocalDate.now().toString()) }
-                onHeld(held)
+            if (!t.isNullOrEmpty()) {
+                val held = withContext(NonCancellable) { hold(t) }
+                if (held != null) onHeld(held) else onFail("the card is gone")
             } else onFail(err ?: "Nothing heard")
         }
     }
 
     fun sayAgain() = withMic {
         val d = draft ?: return@withMic
+        val routeId = d.routeId
+        if (routeId != null) {
+            // A routed set's own card: held in that card's draft, read into that card only.
+            listenOnce(
+                hold = { intake.holdOnRoute(routeId, it) },
+                onHeld = { processRouteHeld(routeId, it, d.values.exerciseId ?: openId) },
+                onFail = { err -> draft = draft?.copy(message = "Did not hear that ($err).") },
+            )
+            return@withMic
+        }
         listenOnce(
             onHeld = { processHeld(it, d.values.exerciseId ?: openId) },
             onFail = { err -> draft = draft?.copy(message = "Did not hear that ($err).") },
         )
     }
 
-    fun accept() {
-        val d = draft ?: return
+    /** The outbox lines of accepting [d] (the set row, then its parse rows) and its set id; null when it cannot be logged. */
+    fun acceptLines(d: ConfirmDraft): Pair<List<OutboxLine>, String>? {
         val v = d.values
-        val ex = exercises.firstOrNull { it.id == v.exerciseId } ?: return
+        val ex = exercises.firstOrNull { it.id == v.exerciseId } ?: return null
         // The server's rules (SetRules): never log a set the server would refuse.
-        if (SetRules.problems(v, ex.isDistance).isNotEmpty()) return
+        if (SetRules.problems(v, ex.isDistance).isNotEmpty()) return null
         val setId = d.setId ?: TrainRepo.newId()
         val row = TrainSetRow(
             setId = setId,
@@ -272,61 +333,133 @@ fun TrainTab() {
             val out = (a.result as? SetGrammar.Result.SetEntry)?.values
             a.row(confirmOutcome(out, final) ?: "accepted", setId)
         } + d.notes.map { it.row("note", setId) }
-        resolve(listOf(OutboxLine.of(row)) + parses.map { OutboxLine.of(it) })
-        rest = RestCue.start(ex.restS, ex.name)
+        return (listOf(OutboxLine.of(row)) + parses.map { OutboxLine.of(it) }) to setId
     }
 
-    /** Log the suggested next set as it stands: one tap on Done, or "done" / "record" by voice. */
+    fun accept() {
+        val d = draft ?: return
+        val ex = exercises.firstOrNull { it.id == d.values.exerciseId } ?: return
+        val routeId = d.routeId
+        if (routeId != null) {
+            // A routed set's own card: exactly this set is written and exactly its route record names it.
+            scope.launch {
+                val setId = capture.acceptSetCard(routeId, d.values)
+                if (setId == null) {
+                    if (draft?.routeId == routeId) draft = draft?.copy(message = "Not logged: check the values, or the set's route card was dropped.")
+                    return@launch
+                }
+                if (draft?.routeId == routeId) draft = ownDraft()
+                rest = RestCue.start(ex.restS, ex.name)
+                TrainSyncWorker.enqueue(context)
+                reload++
+            }
+            return
+        }
+        val (lines, setId) = acceptLines(d) ?: return
+        resolve(lines)
+        rest = RestCue.start(ex.restS, ex.name)
+        // A card a route card opened: its record names the set now (the parse id is the utterance id).
+        val ids = d.attempts.map { it.parseId }
+        if (ids.isNotEmpty()) scope.launch { capture.trainCardAccepted(setId, ids) }
+    }
+
+    /**
+     * Log the suggested next set as it stands: one tap on Done. Its index
+     * comes from the same reservation the voice path uses (review round 2,
+     * finding 4): a voice set still in its undo window holds its index, and
+     * the row is written under that reservation's lock.
+     */
     fun logSuggested(id: String): Boolean {
         val ex = exercises.firstOrNull { it.id == id } ?: return false
         val v = tapValues(id)
         if (SetRules.problems(v, ex.isDistance).isNotEmpty()) return false
-        draft = ConfirmDraft(v)
-        accept()
-        message = "Logged set ${v.setIndex}: " + suggestionLine(v, ex)
+        val wanted = v.setIndex ?: return false
+        draft = null
         offerTap = false
+        scope.launch {
+            val logged = withContext(Dispatchers.IO) {
+                capture.reserveTapSet(ex.id, localDate, wanted) { index ->
+                    val values = v.copy(setIndex = index)
+                    acceptLines(ConfirmDraft(values))?.let { (lines, _) -> repo.resolveDraft(lines); values }
+                }
+            } ?: return@launch
+            TrainSyncWorker.enqueue(context)
+            reload++
+            rest = RestCue.start(ex.restS, ex.name)
+            message = "Logged set ${logged.setIndex}: " + suggestionLine(logged, ex)
+        }
         return true
     }
 
-    /**
-     * A short command said into the mic, handled before the set parser: "done" or "record" logs the
-     * open exercise's suggested set; on the list it closes the first open item (warm-up on a session
-     * day, then the stretch). Returns the message to show, or null when it is not a command.
-     */
-    fun command(transcript: String): String? {
-        val kind = VoiceCommand.of(transcript) ?: return null
-        val open = openId
-        if (open != null && exercises.any { it.id == open }) {
-            if (kind != VoiceCommand.DONE) return null
-            return if (logSuggested(open)) message else "Heard \"$transcript\". The suggested set is incomplete; use Edit."
-        }
-        val list = view?.today ?: return null
-        fun closed(item: String) = pendingEvents.any { it.kind == "done" && it.item == item } ||
-            list.daily.firstOrNull { it.item == item }?.status == "done"
-        val item = when (kind) {
-            VoiceCommand.STRETCH -> "stretch"
-            VoiceCommand.WARMUP -> "warmup"
-            VoiceCommand.DONE -> when {
-                list.isSession && list.warmup.isNotEmpty() && !closed("warmup") -> "warmup"
-                list.daily.any { it.item == "stretch" } && !closed("stretch") -> "stretch"
-                else -> null
-            }
-        } ?: return "Heard \"$transcript\". Nothing open to close; open an exercise to log its set."
-        store(listOf(OutboxLine.of(event("done", item, "voice", text = transcript))))
-        return "Heard \"$transcript\": " + (if (item == "warmup") "warm-up" else item) + " done."
-    }
-
+    /** The app's one mic: what he says is routed with this screen's handler first. */
     fun startVoice() = withMic {
         message = null
-        listenOnce(onHeld = { processHeld(it, openId) },
-            onFail = { openTapEntry("Did not hear a set ($it). Enter it by tap.") },
-            onCommand = { command(it) })
+        capture.tap()
+    }
+
+    fun stopVoice() {
+        if (sayingAgain) { listenJob?.cancel(); sayingAgain = false } else capture.stop()
+    }
+
+    // The screen handler reads the tab's current state each time he speaks.
+    val voiceState by rememberUpdatedState(
+        TrainVoiceState(
+            today = view?.today,
+            openExerciseId = openId,
+            pendingEvents = pendingEvents,
+            suggested = { id -> exercises.firstOrNull { it.id == id }?.let { tapValues(id) } },
+            grammar = grammarContext(openId),
+        ),
+    )
+    DisposableEffect(capture) {
+        val handler = TrainScreenVoice { voiceState }
+        capture.screens.register(ScreenVoices.TRAIN, handler)
+        onDispose { capture.screens.unregister(ScreenVoices.TRAIN, handler) }
+    }
+    LaunchedEffect(capture) {
+        capture.events.collect { e ->
+            when (e) {
+                // A routed set's own card (also when it is the one asked for already, which capture.setCard
+                // below does not repeat): exactly that set's draft.
+                is CaptureEvent.OpenSetCard -> openRouteCard(e.utteranceId)
+                is CaptureEvent.SetRouted -> {
+                    val ex = exercises.firstOrNull { it.id == e.exerciseId }
+                    if (ex != null) rest = RestCue.start(ex.restS, ex.name)
+                }
+                // Drop, Undo or Re-route on the set's route card: its attempt left the draft; the card follows.
+                is CaptureEvent.SetCardClosed -> {
+                    val d = draft
+                    if (d != null && (d.routeId in e.parseIds || d.attempts.any { it.parseId in e.parseIds })) {
+                        draft = ownDraft()
+                    }
+                }
+            }
+        }
+    }
+    // The routed set whose own card is asked for ("Open set card", or a set that just went to its card):
+    // exactly that set's draft, rebuilt from its record when it went missing (round 3, finding 3). The
+    // request outlives this tab, so a card asked for from another tab opens once Train composes.
+    LaunchedEffect(capture) {
+        capture.setCard.collect { uid -> if (uid != null) openRouteCard(uid) }
     }
 
     fun cancel() {
         val d = draft ?: return
+        val routeId = d.routeId
+        if (routeId != null) {
+            draft = null
+            scope.launch {
+                capture.cancelSetCard(routeId)
+                if (draft == null) draft = ownDraft()
+                TrainSyncWorker.enqueue(context)
+                reload++
+            }
+            return
+        }
         val rows = d.attempts.map { it.row("discarded") } + d.notes.map { it.row("note") }
         resolve(rows.map { OutboxLine.of(it) })
+        val ids = d.attempts.map { it.parseId }
+        if (ids.isNotEmpty()) scope.launch { capture.trainCardCancelled(ids) }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -343,7 +476,7 @@ fun TrainTab() {
                         suggestion = if (exercises.any { it.id == openEx.id }) tapValues(openEx.id) else null,
                         listening = listening,
                         onDone = { if (!logSuggested(openEx.id)) openTapEntry("The suggested set is incomplete. Fill it in.") },
-                        onMic = { if (listening) { listenJob?.cancel(); listening = false } else startVoice() },
+                        onMic = { if (listening) stopVoice() else startVoice() },
                         onTap = { openTapEntry() },
                         onRejectVideo = {
                             store(listOf(OutboxLine.of(event("video_rejected", null, "tap", exerciseId = openEx.id))))
@@ -391,7 +524,7 @@ fun TrainTab() {
                 rest?.let { r -> RestTimer(r, onDone = { rest = null }, onSkip = { SpeechOut.stop(); rest = null }) }
                 if (openId == null) {
                     Button(
-                        onClick = { if (listening) { listenJob?.cancel(); listening = false } else startVoice() },
+                        onClick = { if (listening) stopVoice() else startVoice() },
                         modifier = Modifier.fillMaxWidth().height(56.dp),
                     ) { Text(if (listening) "Listening... tap to stop" else "Log by voice") }
                 }
@@ -404,8 +537,12 @@ fun TrainTab() {
                 listening = listening,
                 onChange = { v ->
                     draft = d.copy(values = v)
-                    // Only the values change on disk; a transcript held meanwhile stays (TrainRepo.updateDraft).
-                    if (d.attempts.isNotEmpty() || d.notes.isNotEmpty()) {
+                    val routeId = d.routeId
+                    if (routeId != null) {
+                        // A routed set's own card: only its values change on disk.
+                        scope.launch(Dispatchers.IO) { repo.updateRouteDraft(routeId) { it?.copy(values = v) } }
+                    } else if (d.attempts.isNotEmpty() || d.notes.isNotEmpty()) {
+                        // Only the values change on disk; a transcript held meanwhile stays (TrainRepo.updateDraft).
                         scope.launch(Dispatchers.IO) { repo.updateDraft { it?.takeIf { r -> r.hasCard }?.copy(values = v) ?: it } }
                     }
                 },

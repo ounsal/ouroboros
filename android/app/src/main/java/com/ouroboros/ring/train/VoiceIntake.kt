@@ -93,6 +93,42 @@ class VoiceIntake(
         return Outcome.Card(written, msg)
     }
 
+    // ------------------------------------------------------------ say again on a routed set's own card
+
+    /**
+     * Say again on the own card of the set [routeId] routed (round 3,
+     * finding 3): the transcript is held in THAT card's draft first, with
+     * the same hold rule as [hold]. Null when the card is gone.
+     */
+    suspend fun holdOnRoute(routeId: String, transcript: String): HeldTranscript? = withContext(Dispatchers.IO) {
+        val h = HeldTranscript(parseId = TrainRepo.newId(), at = parser.now(), transcript = transcript,
+            rowId = TrainRepo.newId())
+        repo.updateRouteDraft(routeId) { cur -> cur?.copy(held = cur.held + h) }?.let { h }
+    }
+
+    /**
+     * Read a transcript held on [routeId]'s card into that card only: a set
+     * replaces its values (keeping the exercise when unsaid), anything else
+     * is a note attempt; the held transcript leaves in the same write.
+     */
+    suspend fun processOnRoute(routeId: String, held: HeldTranscript, ctx: SetGrammar.Context): Outcome.Card? {
+        val a = parser.parse(held.transcript, ctx, id = held.parseId, at = held.at)
+        val set = a.result as? SetGrammar.Result.SetEntry
+        return withContext(Dispatchers.IO) {
+            var stored = false
+            val written = repo.updateRouteDraft(routeId) { d ->
+                if (d == null || d.held.none { it.parseId == held.parseId }) return@updateRouteDraft d
+                stored = true
+                val rest = d.held.filter { it.parseId != held.parseId }
+                if (set != null) d.copy(values = set.values.copy(exerciseId = set.values.exerciseId ?: d.values.exerciseId),
+                    attempts = d.attempts + a.toDraftAttempt(), held = rest)
+                else d.copy(notes = d.notes + a.toDraftAttempt(), held = rest)
+            }
+            if (!stored || written == null) null
+            else Outcome.Card(written, if (set == null) "Did not catch a set in \"${held.transcript}\". The card keeps its values." else null)
+        }
+    }
+
     private fun event(h: HeldTranscript, day: String, kind: String, item: String?, text: String?, exerciseId: String?) =
         TrainEventRow(eventId = h.rowId, localDate = day, kind = kind, item = item, exerciseId = exerciseId,
             text = text, source = "voice", at = h.at)

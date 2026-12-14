@@ -2,9 +2,12 @@ package com.ouroboros.ring.journal
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -24,6 +27,12 @@ import java.util.Locale
  *
  * SpeechRecognizer methods MUST be called on the main thread, hence the
  * `mainHandler.post { ... }` shells inside the Flow body.
+ *
+ * BIG BRAIN capture (plan bigbrain-app, D9): on Android 13 and later the
+ * recognizer can read the app's own recording instead of the microphone.
+ * [SpeechIn.listen] takes the read end of a pipe as `audioSource`, fed
+ * 16 kHz mono 16-bit PCM by the one AudioRecord owner (capture/Recorder),
+ * so the WAV file and the transcript come from one stream.
  */
 sealed interface SpeechEvent {
     data object ReadyForSpeech : SpeechEvent
@@ -47,6 +56,17 @@ object SpeechIn {
          * silence extras so the recognizer ends on its default short pause.
          */
         shortUtterance: Boolean = false,
+        /**
+         * Android 13+: read audio from this pipe (16 kHz mono PCM 16-bit)
+         * instead of the microphone. Ignored below Android 13.
+         */
+        audioSource: ParcelFileDescriptor? = null,
+        /**
+         * BIG BRAIN capture: use SpeechRecognizer.createOnDeviceSpeechRecognizer
+         * (Android 12+), so the audio never leaves the phone. The caller checks
+         * [onDeviceAvailable] first (capture/RecognizerPolicy).
+         */
+        onDevice: Boolean = false,
     ): Flow<SpeechEvent> = callbackFlow {
         val app = context.applicationContext
         val mainHandler = Handler(Looper.getMainLooper())
@@ -63,6 +83,12 @@ object SpeechIn {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            if (audioSource != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioSource)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, FEED_SAMPLE_RATE)
+            }
             if (!shortUtterance) {
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15_000L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3_000L)
@@ -97,7 +123,11 @@ object SpeechIn {
         }
 
         mainHandler.post {
-            val r = SpeechRecognizer.createSpeechRecognizer(app)
+            val r = if (onDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(app)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(app)
+            }
             recognizer = r
             r.setRecognitionListener(listener)
             r.startListening(intent)
@@ -113,7 +143,18 @@ object SpeechIn {
         }
     }
 
-    private fun errorMessage(code: Int): String = when (code) {
+    /** The feed format the capture Recorder writes into [listen]'s audioSource. */
+    const val FEED_SAMPLE_RATE = 16_000
+
+    /** True when the phone has an on-device recognizer (Android 12+ and SpeechRecognizer says so). */
+    fun onDeviceAvailable(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context.applicationContext) }.getOrDefault(false)
+
+    /** True when this Android can feed the recognizer from the app's recording (EXTRA_AUDIO_SOURCE). */
+    fun canFeed(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+    fun errorMessage(code: Int): String = when (code) {
         SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
         SpeechRecognizer.ERROR_CLIENT -> "Client side error"
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission missing"

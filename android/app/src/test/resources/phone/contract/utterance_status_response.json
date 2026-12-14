@@ -1,0 +1,7 @@
+{"schema": "phone-utterance-status/1",
+ "utterance_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+ "rev": 5,
+ "dictation": {"state": "filed", "kind": "dictation", "project_id": "bigbrain",
+               "message_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+               "duration_s": 900, "transcript_chars": 11840,
+               "requests_state": "done", "request_ids": ["a1b2c3d4", "0f9e8d7c"], "error": null}}

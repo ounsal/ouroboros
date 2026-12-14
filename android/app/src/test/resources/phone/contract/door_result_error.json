@@ -1,0 +1,4 @@
+{"jsonrpc": "2.0", "id": 3,
+ "result": {"content": [{"type": "text", "text": "{\"error\": \"refused: that action is no longer offered for this item\", \"ok\": false}"}],
+            "structuredContent": {"ok": false, "error": "refused: that action is no longer offered for this item"},
+            "isError": true}}

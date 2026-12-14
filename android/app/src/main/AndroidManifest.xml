@@ -31,6 +31,9 @@
          OS uses to authorize ongoing peripheral I/O. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- BIG BRAIN app: a dictation keeps recording across screen lock in a
+         foreground service of type microphone (plan bigbrain-app, D9). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <!-- Health Connect reader: posts records to the BIGBRAIN intake over
          the tailnet. First network permission in this app. -->
@@ -108,6 +111,12 @@
             android:name=".sync.SyncService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <!-- BIG BRAIN app: the capture (dictation) service, type microphone. -->
+        <service
+            android:name=".capture.DictationService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- Health Connect privacy rationale (Android 13 and lower). -->
         <activity

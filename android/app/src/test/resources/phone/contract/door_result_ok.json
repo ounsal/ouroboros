@@ -1,0 +1,4 @@
+{"jsonrpc": "2.0", "id": 1,
+ "result": {"content": [{"type": "text", "text": "{\"id\": \"dGFzazE\", \"ok\": true, \"title\": \"Call the accountant about the Texas filing\"}"}],
+            "structuredContent": {"ok": true, "id": "dGFzazE", "title": "Call the accountant about the Texas filing"},
+            "isError": false}}

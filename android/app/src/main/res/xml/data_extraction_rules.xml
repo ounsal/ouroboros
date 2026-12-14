@@ -8,6 +8,10 @@
         <!-- Health Connect reader state: token override and device-bound
              changes tokens. Never leaves the phone. -->
         <exclude domain="file" path="datastore/health_sync.preferences_pb" />
+        <!-- BIG BRAIN capture: recordings, transcripts, the outbox (a restored
+             outbox would replay a task) and the Floor cache. Never leaves the phone. -->
+        <exclude domain="file" path="capture" />
+        <exclude domain="file" path="capture/floor.json" />
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
         <include .../>
         <exclude .../>
@@ -15,5 +19,7 @@
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore/health_sync.preferences_pb" />
+        <exclude domain="file" path="capture" />
+        <exclude domain="file" path="capture/floor.json" />
     </device-transfer>
 </data-extraction-rules>

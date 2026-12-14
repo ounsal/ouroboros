@@ -1,0 +1,19 @@
+[
+  {"schema": "phone-route/1", "destination": "health_set", "project_id": null,
+   "payload": {"exercise": "dumbbell press", "sets": 2, "reps": 8, "load_value": 25, "unit": "lb", "rir": 2},
+   "confidence": 0.97, "ask": null},
+  {"schema": "phone-route/1", "destination": "task", "project_id": null,
+   "payload": {"title": "Call the accountant", "due": "2026-12-15", "notes": null},
+   "confidence": 0.88, "ask": null},
+  {"schema": "phone-route/1", "destination": "project_dictation", "project_id": "bigbrain",
+   "payload": {"wants_requests": null},
+   "confidence": 0.99, "ask": null},
+  {"schema": "phone-route/1", "destination": "project_note", "project_id": "pusula",
+   "payload": {"text": "Ask the pilot school for the October numbers."},
+   "confidence": 0.71, "ask": null},
+  {"schema": "phone-route/1", "destination": "floor_action", "project_id": null,
+   "payload": {"action": "hold", "item_words": "physics verifier", "note": "waiting on the lawyer"},
+   "confidence": 0.84, "ask": null},
+  {"schema": "phone-route/1", "destination": "unclear", "project_id": null,
+   "payload": {}, "confidence": 0.2, "ask": "Is that a note for a project, or a task?"}
+]

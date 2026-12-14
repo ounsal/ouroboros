@@ -1,0 +1,9 @@
+{"ok": true,
+ "items": [
+   {"key": "spec:physics-verifier", "title": "Physics verifier", "stage": "plan", "label": "Plan ready",
+    "whose": "owner", "next": "Approve the plan and the build starts.", "band": "yours",
+    "actions": [
+      {"action": "approve", "label": "Approve", "target": "spec:physics-verifier", "note_required": false, "job": null, "needs_approval": false},
+      {"action": "hold", "label": "Hold", "target": "spec:physics-verifier", "note_required": true, "job": null, "needs_approval": false}
+    ]}
+ ]}

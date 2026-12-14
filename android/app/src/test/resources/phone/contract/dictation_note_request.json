@@ -1,0 +1,7 @@
+{"schema": "phone-dictation/1",
+ "utterance_id": "b1c2d3e4-f5a6-4b7c-8d9e-0f1a2b3c4d5e",
+ "project_id": "pusula", "kind": "note",
+ "said_at": "2026-12-14T11:20:00-05:00",
+ "audio_id": null,
+ "text": "Ask the pilot school for the October numbers.", "language": "en-US",
+ "wants_requests": false, "test": false}

@@ -9,6 +9,10 @@
     <!-- Health Connect reader state: token override and device-bound
          changes tokens. Never leaves the phone. -->
     <exclude domain="file" path="datastore/health_sync.preferences_pb" />
+    <!-- BIG BRAIN capture: recordings, transcripts, the outbox (a restored
+         outbox would replay a task) and the Floor cache. Never leaves the phone. -->
+    <exclude domain="file" path="capture" />
+    <exclude domain="file" path="capture/floor.json" />
     <!--
    <include domain="sharedpref" path="."/>
    <exclude domain="sharedpref" path="device.xml"/>

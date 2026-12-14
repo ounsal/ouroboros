@@ -46,14 +46,20 @@ data class DraftRecord(
     /** True when a confirm card is open (something he said read as a set, or a say-again note). */
     val hasCard: Boolean get() = attempts.isNotEmpty() || notes.isNotEmpty()
 
-    fun toDraft(): ConfirmDraft = ConfirmDraft(
+    /** The card to show; [routeId] names the routed set whose own card this is (null: the tab's own draft). */
+    fun toDraft(routeId: String? = null): ConfirmDraft = ConfirmDraft(
         values = values,
         attempts = attempts.map { it.toAttempt() },
         notes = notes.map { it.toAttempt() },
         setId = setId,
         localDate = localDate,
+        routeId = routeId,
     )
 }
+
+/** train_route_drafts.json: the own card of each routed set that waits for his tap, by utterance id (round 3, finding 3). */
+@Serializable
+data class RouteDrafts(val drafts: Map<String, DraftRecord> = emptyMap())
 
 const val PENDING_OUTCOME = "pending"
 

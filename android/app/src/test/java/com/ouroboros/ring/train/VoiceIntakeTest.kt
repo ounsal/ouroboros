@@ -117,4 +117,32 @@ class VoiceIntakeTest {
         assertEquals(listOf(h), rec.held)
         assertEquals(3, rec.values.rir)
     }
+
+    @Test fun say_again_on_a_routed_sets_own_card_is_held_there_and_read_into_that_card_only() = runTest {
+        // Review round 3, finding 3: each routed set has its own card; a say-again changes that card alone.
+        val repo = TrainRepo(tmp.root, NoServer)
+        val v1 = SetValues("trap_bar_deadlift", 1, 100.0, "kg", 5, null, null)
+        val v2 = SetValues("trap_bar_deadlift", 2, 120.0, "kg", 3, null, 1)
+        for ((uid, v) in listOf("u1" to v1, "u2" to v2)) {
+            repo.updateRouteDraft(uid) { DraftRecord("set-$uid", "2026-12-04", v, listOf(DraftAttempt(
+                TrainParseRow(parseId = uid, transcript = "routed", parser = "regex", outcome = PENDING_OUTCOME), v))) }
+        }
+        val intake = intake(null)
+        val held = intake.holdOnRoute("u1", "trap bar 105 kilos 5 reps 2 left")!!
+        // Held on that card before any parse.
+        assertEquals(listOf(held), repo.routeDraft("u1")!!.held)
+        val out = intake.processOnRoute("u1", held, ctx)!!
+        val card = repo.routeDraft("u1")!!
+        assertEquals(card, out.record)
+        assertTrue(card.held.isEmpty())
+        assertEquals(105.0, card.values.loadValue!!, 0.0)
+        assertEquals(2, card.values.rir)
+        assertEquals(listOf("u1", held.parseId), card.attempts.map { it.parse.parseId })
+        assertEquals("set-u1", card.setId)
+        // The other set's card and the tab's own draft are untouched.
+        assertEquals(v2, repo.routeDraft("u2")!!.values)
+        assertNull(repo.openDraft())
+        // A card that is gone holds nothing.
+        assertNull(intake.holdOnRoute("u3", "anything"))
+    }
 }

@@ -12,24 +12,30 @@ import androidx.compose.ui.unit.dp
 import com.ouroboros.ring.R
 
 /**
- * Top-level tabs in the bottom NavigationBar. Order is meaningful:
- * Today is the front door, Talk is the user's main input modality,
- * Patterns is opt-in for the curious, Settings hides everything dev-y
- * plus the honesty pages.
- *
- * Per [[product-brief]]: minimum surface, plain language, awareness > metrics.
+ * Top-level tabs of the BIG BRAIN app (plan bigbrain-app, J1). Capture is
+ * the front door and the start tab; Floor is the owner's dashboard; Health
+ * is the Ouroboros module (Today, Train, Patterns, Ring); Settings keeps
+ * everything dev-y plus the door and outbox state. [wire] is the
+ * phone-utterance/1 `screen.tab` value.
  */
-enum class AppTab(val label: String) {
-    Today("Today"),
-    Train("Train"),
-    Talk("Talk"),
-    Patterns("Patterns"),
-    Settings("Settings"),
+enum class AppTab(val label: String, val wire: String) {
+    Capture("Capture", "capture"),
+    Floor("Floor", "floor"),
+    Health("Health", "health"),
+    Settings("Settings", "settings"),
+}
+
+/** The inner row of the Health tab. [wire] is the record's `screen.detail` value. */
+enum class HealthSection(val label: String, val wire: String) {
+    Today("Today", "today"),
+    Train("Train", "train"),
+    Patterns("Patterns", "patterns"),
+    Ring("Ring", "ring"),
 }
 
 /**
- * Tab icon. We reuse the Ouroboros mark for Today; the other tabs use
- * Material symbols as a vector path stub (kept inline so we don't pull in
+ * Tab icon. Health keeps the Ouroboros mark; the other tabs use Material
+ * symbols as vector paths (kept inline so we don't pull in
  * material-icons-extended).
  */
 @Composable
@@ -37,26 +43,20 @@ fun TabIcon(tab: AppTab, selected: Boolean) {
     val tint = if (selected) MaterialTheme.colorScheme.primary
         else MaterialTheme.colorScheme.onSurfaceVariant
     when (tab) {
-        AppTab.Today -> Image(
+        AppTab.Health -> Image(
             painter = painterResource(R.drawable.ic_ouroboros),
             contentDescription = tab.label,
             modifier = Modifier.size(22.dp),
             colorFilter = ColorFilter.tint(tint),
         )
-        AppTab.Train -> Icon(
-            painter = painterResource(R.drawable.ic_tab_train),
+        AppTab.Capture -> Icon(
+            painter = painterResource(R.drawable.ic_tab_capture),
             contentDescription = tab.label,
             tint = tint,
             modifier = Modifier.size(22.dp),
         )
-        AppTab.Talk -> Icon(
-            painter = painterResource(R.drawable.ic_tab_talk),
-            contentDescription = tab.label,
-            tint = tint,
-            modifier = Modifier.size(22.dp),
-        )
-        AppTab.Patterns -> Icon(
-            painter = painterResource(R.drawable.ic_tab_patterns),
+        AppTab.Floor -> Icon(
+            painter = painterResource(R.drawable.ic_tab_floor),
             contentDescription = tab.label,
             tint = tint,
             modifier = Modifier.size(22.dp),

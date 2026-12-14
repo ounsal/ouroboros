@@ -1,0 +1,4 @@
+{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+ "params": {"name": "task_create",
+            "arguments": {"title": "Call the accountant about the Texas filing", "due": "2026-12-15",
+                          "notes": "Said to the BIG BRAIN app, utterance a2c4e6f8-1b3d-4f5a-8c7e-9d0b1a2c3e4f"}}}

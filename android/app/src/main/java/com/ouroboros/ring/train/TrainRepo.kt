@@ -49,6 +49,8 @@ data class SyncResult(
  *    (the union of server logged[] and local logged+outbox rows, by set_id).
  *  - train_draft.json: transcripts held from the moment recognition returns
  *    and the open confirm card (TrainDraft.kt, VoiceIntake.kt).
+ *  - train_route_drafts.json: one confirm card per set routed from the
+ *    app's mic that waits for his tap, keyed by its utterance id.
  *
  * Plain JVM (java.io and the [TrainApi] interface), so it tests without a
  * device. One process-wide lock guards the files; sync passes run one at a
@@ -64,6 +66,7 @@ class TrainRepo(
     private val rejectedFile get() = File(dir, REJECTED_FILE)
     private val loggedFile get() = File(dir, LOGGED_FILE)
     private val draftFile get() = File(dir, DRAFT_FILE)
+    private val routeDraftsFile get() = File(dir, ROUTE_DRAFTS_FILE)
 
     // ---------------- today ----------------
 
@@ -212,6 +215,45 @@ class TrainRepo(
 
     fun clearDraft() = resolveDraft(emptyList())
 
+    // ---------------- route set cards ----------------
+    //
+    // Each set routed from the app's mic that waits for his tap has its OWN
+    // card draft, keyed by its utterance id (round 3, finding 3), in
+    // train_route_drafts.json. It never shares the tab's own draft above, so
+    // two routed sets never merge: Accept writes that set only.
+
+    /** Every route set card on disk, oldest first, by utterance id. */
+    fun routeDrafts(): Map<String, DraftRecord> = synchronized(FILE_LOCK) { readRouteDrafts() }
+
+    /** The card draft of the set [routeId] (an utterance id) routed, or null. */
+    fun routeDraft(routeId: String): DraftRecord? = routeDrafts()[routeId]
+
+    /** Read, change and write the card of [routeId] in one step under the file lock; [f] returning null removes it. */
+    fun updateRouteDraft(routeId: String, f: (DraftRecord?) -> DraftRecord?): DraftRecord? = synchronized(FILE_LOCK) {
+        val all = LinkedHashMap(readRouteDrafts())
+        val next = f(all[routeId])
+        if (next == null) all.remove(routeId) else all[routeId] = next
+        if (all.isEmpty()) routeDraftsFile.delete()
+        else writeAtomic(routeDraftsFile, TrainJson.encodeToString(RouteDrafts.serializer(), RouteDrafts(all)))
+        next
+    }
+
+    /**
+     * Resolve the card of [routeId]: its rows land in the outbox, then the
+     * card goes. A crash between the two leaves the card to resolve again
+     * with the same set and parse ids (the server deduplicates).
+     */
+    fun resolveRouteDraft(routeId: String, lines: List<OutboxLine>) = synchronized(FILE_LOCK) {
+        append(lines)
+        updateRouteDraft(routeId) { null }
+    }
+
+    private fun readRouteDrafts(): Map<String, DraftRecord> {
+        val f = routeDraftsFile
+        if (!f.exists()) return emptyMap()
+        return RouteDrafts.serializer().decodeOrNull(f.readText())?.drafts.orEmpty()
+    }
+
     // ---------------- outbox ----------------
 
     fun appendSet(row: TrainSetRow) = append(listOf(OutboxLine.of(row)))
@@ -232,6 +274,24 @@ class TrainRepo(
     }
 
     fun pending(): List<OutboxLine> = synchronized(FILE_LOCK) { readLines(outboxFile).mapNotNull { it.second } }
+
+    /** Ids of every line this phone holds: outbox, acknowledged sets and refused rows (a replay check). */
+    fun knownIds(): Set<String> = synchronized(FILE_LOCK) {
+        (readLines(outboxFile) + readLines(loggedFile) + readLines(rejectedFile)).mapNotNullTo(HashSet()) { it.second?.id }
+    }
+
+    /**
+     * Append [lines] unless their first line's id is already held (a filing
+     * replayed after the process died between this write and the record of
+     * it). Returns true when written. Under the file lock, so a replay racing
+     * the first write still writes once.
+     */
+    fun appendOnce(lines: List<OutboxLine>): Boolean = synchronized(FILE_LOCK) {
+        val first = lines.firstOrNull() ?: return false
+        if (first.id in knownIds()) return false
+        append(lines)
+        true
+    }
 
     fun pendingSets(localDate: String): List<TrainSetRow> =
         pending().mapNotNull { it.set }.filter { it.localDate == localDate }
@@ -365,6 +425,7 @@ class TrainRepo(
         const val REJECTED_FILE = "train_rejected.jsonl"
         const val LOGGED_FILE = "train_logged.jsonl"
         const val DRAFT_FILE = "train_draft.json"
+        const val ROUTE_DRAFTS_FILE = "train_route_drafts.json"
         const val FROM_LAST_SYNC = "from last sync"
         const val OFFLINE_MAY_DIFFER = "offline - last synced plan, may differ"
         private const val BATCH = 200

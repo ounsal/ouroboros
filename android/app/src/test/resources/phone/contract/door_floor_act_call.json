@@ -1,0 +1,3 @@
+{"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+ "params": {"name": "floor_act",
+            "arguments": {"action": "hold", "target": "spec:physics-verifier", "note": "waiting on the lawyer"}}}

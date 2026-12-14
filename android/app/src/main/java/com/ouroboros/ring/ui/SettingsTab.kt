@@ -48,6 +48,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ouroboros.ring.audio.SpeechOut
+import com.ouroboros.ring.bigbrain.CaptureSyncWorker
+import com.ouroboros.ring.bigbrain.DoorResult
+import com.ouroboros.ring.bigbrain.DoorTool
+import com.ouroboros.ring.bigbrain.McpClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 import com.ouroboros.ring.ble.RecordedBleSource
 import com.ouroboros.ring.db.BaselineProfileEntity
 import com.ouroboros.ring.db.RingDatabase
@@ -81,7 +89,6 @@ fun SettingsTab(
     val prefs = remember { RingPreferences(context) }
     val scope = rememberCoroutineScope()
     val speakWarnings by prefs.speakWarnings.collectAsState(initial = false)
-    val syncSnapshot by SyncStatus.state.collectAsState()
     var profile by remember { mutableStateOf<BaselineProfileEntity?>(null) }
     var debugExpanded by remember { mutableStateOf(false) }
     var trace by remember { mutableStateOf("traces/realistic.jsonl") }
@@ -132,34 +139,11 @@ fun SettingsTab(
             }
         }
 
-        // RING + SYNC
-        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Ring", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                if (pairedMac == null) {
-                    Text(
-                        "No ring paired.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedButton(onClick = onPairRing, modifier = Modifier.fillMaxWidth()) { Text("Pair a ring") }
-                } else {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(pairedName ?: "Paired ring", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(pairedMac, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        TextButton(onClick = onUnpair) { Text("Unpair", color = MaterialTheme.colorScheme.primary) }
-                    }
-                    Text(syncDetailLine(syncSnapshot), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    OutlinedButton(
-                        onClick = { SyncService.tick(context) },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = syncSnapshot.phase !is Phase.Syncing,
-                    ) { Text(if (syncSnapshot.phase is Phase.Syncing) "Syncing..." else "Sync now") }
-                }
-            }
-        }
+        // BIG BRAIN: the door and the capture outbox
+        BigBrainSection()
+
+        // RING + SYNC (also on Health > Ring)
+        RingCard(pairedMac = pairedMac, pairedName = pairedName, onUnpair = onUnpair, onPairRing = onPairRing)
 
         // HEALTH CONNECT
         HealthConnectSection()
@@ -342,6 +326,48 @@ fun SettingsTab(
                 TextButton(onClick = { confirmStartOver = false }) { Text("Cancel") }
             },
         )
+    }
+}
+
+/**
+ * The ring's pairing and sync block. Shown in Settings and on the Health
+ * tab's Ring section (plan bigbrain-app S5).
+ */
+@Composable
+fun RingCard(
+    pairedMac: String?,
+    pairedName: String?,
+    onUnpair: () -> Unit,
+    onPairRing: () -> Unit,
+) {
+    val context = LocalContext.current
+    val syncSnapshot by SyncStatus.state.collectAsState()
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Ring", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+            if (pairedMac == null) {
+                Text(
+                    "No ring paired.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(onClick = onPairRing, modifier = Modifier.fillMaxWidth()) { Text("Pair a ring") }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(pairedName ?: "Paired ring", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(pairedMac, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = onUnpair) { Text("Unpair", color = MaterialTheme.colorScheme.primary) }
+                }
+                Text(syncDetailLine(syncSnapshot), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedButton(
+                    onClick = { SyncService.tick(context) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = syncSnapshot.phase !is Phase.Syncing,
+                ) { Text(if (syncSnapshot.phase is Phase.Syncing) "Syncing..." else "Sync now") }
+            }
+        }
     }
 }
 
@@ -558,4 +584,122 @@ private fun HealthConnectSection() {
             }
         }
     }
+}
+
+/** What the BIG BRAIN card shows about the capture outbox, read off the main thread. */
+private data class OutboxView(
+    val total: Int = 0,
+    val waiting: Int = 0,
+    val unconfirmed: Int = 0,
+    val rejected: Int = 0,
+    val oldestMin: Long? = null,
+    val lastPass: String? = null,
+    val error: String? = null,
+)
+
+/**
+ * The door and the capture outbox (plan bigbrain-app S5): the door URL and
+ * whether a door token is built into this APK (never the token), the outbox
+ * count and its oldest age, the last pass and its error line, a Sync now
+ * button and a Test door button that calls door_whoami.
+ */
+@Composable
+private fun BigBrainSection() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val store = remember { CaptureSyncWorker.store(context) }
+    var view by remember { mutableStateOf(OutboxView()) }
+    var doorLine by remember { mutableStateOf("") }
+    var testing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            view = withContext(Dispatchers.IO) {
+                val s = store.summary()
+                val st = store.syncStatus()
+                OutboxView(
+                    total = s.total,
+                    waiting = s.waiting,
+                    unconfirmed = s.unconfirmed,
+                    rejected = store.rejected().size,
+                    oldestMin = s.oldestAge?.toMinutes(),
+                    lastPass = st.lastPassAt,
+                    error = st.error,
+                )
+            }
+            delay(5_000)
+        }
+    }
+
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("BIG BRAIN", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+            Text(
+                "Door: " + BuildConfig.DOOR_URL.ifBlank { "not set in this build" },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text(
+                if (BuildConfig.DOOR_TOKEN.isNotBlank()) "Door token: built in" else "Door token: not built in",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (BuildConfig.DOOR_TOKEN.isNotBlank()) MaterialTheme.colorScheme.onSurfaceVariant
+                    else MaterialTheme.colorScheme.error,
+            )
+            // Which recognizer hears the mic (capture/RecognizerPolicy): the user sees when it is not on-device.
+            val speechLine = remember {
+                com.ouroboros.ring.capture.RecognizerPolicy.statusLine(
+                    com.ouroboros.ring.journal.SpeechIn.onDeviceAvailable(context))
+            }
+            Text(speechLine, style = MaterialTheme.typography.bodySmall)
+            Text(
+                when {
+                    view.total == 0 -> "Outbox: empty"
+                    else -> "Outbox: ${view.total} op(s), ${view.waiting} waiting" +
+                        (view.oldestMin?.let { ", oldest $it min" } ?: "") +
+                        (if (view.unconfirmed > 0) ", ${view.unconfirmed} unconfirmed" else "")
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (view.rejected > 0) {
+                Text("Refused by the server: ${view.rejected}", style = MaterialTheme.typography.bodySmall)
+            }
+            Text(
+                view.lastPass?.let { "Last pass $it" } ?: "No pass yet.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            view.error?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            OutlinedButton(
+                onClick = { CaptureSyncWorker.enqueue(context) },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Sync now") }
+            OutlinedButton(
+                onClick = {
+                    testing = true
+                    doorLine = "Asking the door..."
+                    scope.launch {
+                        val r = CaptureSyncWorker.door()
+                            .call(DoorTool.WHOAMI, JsonObject(emptyMap()), McpClient.SESSION_SETTINGS)
+                        doorLine = doorTestLine(r)
+                        testing = false
+                    }
+                },
+                enabled = !testing,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (testing) "Testing..." else "Test door") }
+            if (doorLine.isNotEmpty()) {
+                Text(doorLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+private fun doorTestLine(r: DoorResult): String = when (r) {
+    is DoorResult.Ok -> "Door answered: " + r.structured.toString().take(200)
+    is DoorResult.ToolError -> "Door refused: ${r.words.take(200)}"
+    DoorResult.Unauthorized -> "The door refused this phone (401)."
+    is DoorResult.NotSent -> "Could not reach the door: ${r.reason}"
+    is DoorResult.Unconfirmed -> "No answer from the door: ${r.reason}"
+    is DoorResult.NotConfigured -> "Not set up: ${r.reason}"
 }
