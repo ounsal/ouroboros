@@ -1,0 +1,43 @@
+{
+  "schema": "training_repeat_preview/1",
+  "local_date": "2026-12-16",
+  "session_letter": "A",
+  "program_version": 2,
+  "source_date": "2026-12-11",
+  "source_kind": "prior_session",
+  "source_complete": false,
+  "already_logged_count": 0,
+  "already_complete": false,
+  "sets_to_log": [
+    {
+      "exercise_id": "trap_bar_deadlift",
+      "exercise_name": "Trap-bar deadlift",
+      "measure": "reps",
+      "per_side": false,
+      "source": "prior_session",
+      "sets": [
+        {"set_index": 1, "load_value": 30.0, "unit": "kg", "reps": 8, "distance_m": null, "rir": 3},
+        {"set_index": 2, "load_value": 30.0, "unit": "kg", "reps": 8, "distance_m": null, "rir": 3}
+      ]
+    },
+    {
+      "exercise_id": "kettlebell_swing",
+      "exercise_name": "Kettlebell swing",
+      "measure": "reps",
+      "per_side": false,
+      "source": "targets",
+      "sets": [
+        {"set_index": 1, "load_value": null, "unit": "kg", "reps": 15, "distance_m": null, "rir": 3},
+        {"set_index": 2, "load_value": null, "unit": "kg", "reps": 15, "distance_m": null, "rir": 3}
+      ]
+    }
+  ],
+  "total_sets_to_log": 4,
+  "skipped_exercises": [],
+  "needs_load": ["kettlebell_swing"],
+  "conflict": null,
+  "next_session_after": {
+    "date": "2026-12-18",
+    "kind": "B"
+  }
+}

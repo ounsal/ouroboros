@@ -1,0 +1,10 @@
+{
+  "error": "session_conflict",
+  "detail": "2026-12-14 already has Session B logged (17 sets)",
+  "conflict": {
+    "letter": "B",
+    "sets_logged": 17,
+    "full_session": true,
+    "message": "2026-12-14 already has a full Session B (17 sets)."
+  }
+}

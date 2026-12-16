@@ -1,0 +1,23 @@
+{
+  "schema": "training_profile_preview_request/1",
+  "session_id": "8e7d6c5b-4a39-4827-9615-041322314059",
+  "edits": {
+    "schedule": {
+      "mode": "weekdays",
+      "weekdays": ["monday", "wednesday", "friday"],
+      "every_n_days": null
+    },
+    "equipment": ["barbell", "trap_bar", "dumbbell", "kettlebell", "machine", "cable", "bodyweight"],
+    "post_meal_walks": {
+      "enabled": false,
+      "walks_target": 3,
+      "walk_min_minutes": 10
+    },
+    "steps_target": 8000,
+    "pt_warmup_enabled": true,
+    "substitutions": [
+      {"from_id": "chest_supported_row", "to_id": "kettlebell_swing", "reason": "gym equipment"}
+    ],
+    "drop_exercises": ["pallof_press", "db_curl"]
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "schema": "training_intake_reply/1",
+  "session_id": "9f8e7d6c-5b4a-4321-8765-0123456789ab",
+  "turn_id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+  "state": "proposal_ready",
+  "model_available": true,
+  "retryable": false,
+  "assistant_message": "Ready to turn off post-meal walks and switch your schedule to Monday, Wednesday, Friday. Takes effect today (2026-12-16).",
+  "question": null,
+  "suggestions": [],
+  "proposal": {
+    "proposal_id": "f0e1d2c3-b4a5-4678-9abc-def012345678",
+    "base_profile_version": 1,
+    "next_program_version": 3,
+    "effective_from": "2026-12-16",
+    "effective_label": "today",
+    "summary": "Post-meal walks off; schedule Monday, Wednesday, Friday",
+    "diff": [
+      {"field": "daily.post_meal_walks", "kind": "changed", "before": "3 x 10 min", "after": "off"},
+      {"field": "schedule", "kind": "changed", "before": "every 2 days", "after": "monday, wednesday, friday"}
+    ]
+  }
+}

@@ -36,17 +36,21 @@ fun <T> KSerializer<T>.encodeContract(value: T): String = ContractJson.encodeToS
 
 // ---------------------------------------------------------------- enumerations
 
-/** Section 1: the eight destinations. */
+/** Section 1: the nine destinations. */
 object Destination {
     const val HEALTH_SET = "health_set"
     const val HEALTH_DAY = "health_day"
     const val HEALTH_NOTE = "health_note"
+    const val HEALTH_SESSION_REPEAT = "health_session_repeat"
     const val TASK = "task"
     const val PROJECT_NOTE = "project_note"
     const val PROJECT_DICTATION = "project_dictation"
     const val FLOOR_ACTION = "floor_action"
     const val UNCLEAR = "unclear"
-    val ALL = listOf(HEALTH_SET, HEALTH_DAY, HEALTH_NOTE, TASK, PROJECT_NOTE, PROJECT_DICTATION, FLOOR_ACTION, UNCLEAR)
+    val ALL = listOf(
+        HEALTH_SET, HEALTH_DAY, HEALTH_NOTE, HEALTH_SESSION_REPEAT,
+        TASK, PROJECT_NOTE, PROJECT_DICTATION, FLOOR_ACTION, UNCLEAR,
+    )
     /** The destinations a config serves a mode for (everything but unclear). */
     val ROUTED = ALL - UNCLEAR
 }

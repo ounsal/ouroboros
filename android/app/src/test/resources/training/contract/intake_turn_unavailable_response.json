@@ -1,0 +1,12 @@
+{
+  "schema": "training_intake_reply/1",
+  "session_id": "9f8e7d6c-5b4a-4321-8765-0123456789ab",
+  "turn_id": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f",
+  "state": "model_unavailable",
+  "model_available": false,
+  "retryable": true,
+  "assistant_message": "The local model is busy right now. Try again in a minute, or use the quick adjustments below.",
+  "question": null,
+  "suggestions": [],
+  "proposal": null
+}

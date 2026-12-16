@@ -15,10 +15,17 @@ import com.ouroboros.ring.bigbrain.RouterName
 import com.ouroboros.ring.bigbrain.UtteranceKind
 import com.ouroboros.ring.bigbrain.Utterance
 import com.ouroboros.ring.floor.FloorModels
+import com.ouroboros.ring.health.PostResult
 import com.ouroboros.ring.train.DraftAttempt
 import com.ouroboros.ring.train.DraftRecord
 import com.ouroboros.ring.train.OutboxLine
 import com.ouroboros.ring.train.PENDING_OUTCOME
+import com.ouroboros.ring.train.PendingRepeatConflict
+import com.ouroboros.ring.train.RepeatConflict
+import com.ouroboros.ring.train.RepeatPreview
+import com.ouroboros.ring.train.RepeatRequest
+import com.ouroboros.ring.train.RepeatUndo
+import com.ouroboros.ring.train.SessionRepeatGrammar
 import com.ouroboros.ring.train.SetGrammar
 import com.ouroboros.ring.train.SetRules
 import com.ouroboros.ring.train.SetValues
@@ -31,7 +38,9 @@ import com.ouroboros.ring.train.TrainToday
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.security.MessageDigest
 import java.time.Instant
+import java.time.LocalDate
 
 /** What filing a final destination came to. */
 sealed class FileOutcome {
@@ -86,13 +95,19 @@ class Filer(
     /** FloorResolve over the cached floor_list, set at app start. Null: a spoken Floor action asks. */
     @Volatile var floorResolver: FloorResolver? = null
 
-    fun file(rec: Utterance, notBefore: Instant?): FileOutcome {
+    /**
+     * [replaceSession]: he tapped the button that says a whole-session log
+     * replaces the session its day already holds. It comes only from that
+     * tap, never from the record.
+     */
+    fun file(rec: Utterance, notBefore: Instant?, replaceSession: Boolean = false): FileOutcome {
         val f = rec.final ?: return FileOutcome.Ask(RouteCard.askLine(rec))
         val p = f.payload
         return when (f.destination) {
             Destination.HEALTH_SET -> fileSet(rec, p)
             Destination.HEALTH_DAY -> fileDay(rec, p)
             Destination.HEALTH_NOTE -> fileNote(rec, p)
+            Destination.HEALTH_SESSION_REPEAT -> fileRepeat(rec, p, replaceSession)
             Destination.TASK -> {
                 val title = p.s("title") ?: return FileOutcome.Ask("What is the task?")
                 val args = buildJsonObject {
@@ -160,10 +175,93 @@ class Filer(
         val f = rec.filed
         if (f.via != FiledVia.TRAINING || f.state != FiledState.PENDING) return null
         val ref = f.ref ?: return null
-        val refused = train.rejected().firstOrNull { it.id == ref }
+        // The outbox first: a line leaves it only after its refusal, conflict or undo is on disk, so a pass
+        // running meanwhile never makes a refused row look landed.
+        if (train.pending().any { it.id == ref && it.type != OutboxLine.REPEAT_UNDO }) return null
+        if (train.repeatConflict(ref) != null || train.settledUndo(ref) != null) return null
+        val refused = train.rejected().firstOrNull { it.id == ref && it.type != OutboxLine.REPEAT_UNDO }
         if (refused != null) return f.copy(state = FiledState.FAILED, error = refused.problem ?: "refused by the server", at = at)
-        if (train.pending().any { it.id == ref }) return null
         return f.copy(state = FiledState.LANDED, error = null, at = at)
+    }
+
+    /** Server preview of a spoken whole-session repeat. */
+    suspend fun previewRepeat(localDate: String, sessionLetter: String): Pair<RepeatPreview?, PostResult> =
+        train.previewRepeat(localDate, sessionLetter)
+
+    /** Session letter due on [date]: cached first, else a fresh GET /training/today. */
+    suspend fun resolveDueLetter(date: LocalDate): String? =
+        train.dueLetterFor(date) ?: run {
+            train.refreshToday(date)
+            train.dueLetterFor(date)
+        }
+
+    /** The repeats held for his decision (their day holds another session), by utterance id. */
+    fun heldConflicts(): Map<String, PendingRepeatConflict> =
+        train.repeatConflicts().mapNotNull { c -> c.request.utteranceId?.let { it to c } }.toMap()
+
+    /** Keep the conflict the preview found for [rec]'s repeat, so the card asks the same thing after a restart. */
+    fun holdConflict(rec: Utterance, conflict: RepeatConflict) {
+        val p = rec.final?.payload ?: return
+        train.holdRepeatConflict(PendingRepeatConflict(
+            request = RepeatRequest(
+                repeatId = repeatId(rec),
+                localDate = p.s("local_date") ?: return,
+                sessionLetter = p.s("session_letter") ?: return,
+                entry = "voice",
+                utteranceId = rec.utteranceId,
+            ),
+            detail = conflict.message,
+            conflict = conflict,
+            at = store.nowText(),
+        ))
+    }
+
+    /**
+     * The repeat [rec] already queued though the record does not name it (the
+     * process died between the two writes): the filed block to record, or null.
+     */
+    fun queuedRepeat(rec: Utterance): Filed? {
+        if (rec.final?.destination != Destination.HEALTH_SESSION_REPEAT) return null
+        if (rec.filed.state != FiledState.PENDING || rec.filed.via != FiledVia.NONE) return null
+        val id = listOf(repeatId(rec, overwrite = true), repeatId(rec)).firstOrNull { train.knowsRepeat(it) } ?: return null
+        return Filed(FiledState.PENDING, FiledVia.TRAINING, id, null, null, store.nowText())
+    }
+
+    /** Undo of the queued or sent repeat [repeatId]: what it came to, or that the server undo is on its way. */
+    fun undoRepeat(repeatId: String): RepeatUndo =
+        train.requestRepeatUndo(repeatId, "voice undo").also { if (it == RepeatUndo.UNDOING) onTrainAppend() }
+
+    fun undoingRepeats(): Set<String> = train.undoingIds()
+
+    /** Why each queued whole-session log (or its undo) does not go through, by repeat id. */
+    fun blockedRepeats(): Map<String, String> = train.blockedRepeats()
+
+    /** A repeat whose record says refused, and that was sent again from the Train tab since. */
+    fun sentAgain(rec: Utterance): Boolean =
+        rec.filed.state == FiledState.FAILED && rec.filed.via == FiledVia.TRAINING && rec.filed.ref?.let { train.sentAgain(it) } == true
+
+    fun settledUndos(): Map<String, RepeatUndo> = train.settledUndos()
+
+    /** Why the server refused each undo it refused, by repeat id. */
+    fun refusedUndos(): Map<String, String> =
+        train.rejected().filter { it.type == OutboxLine.REPEAT_UNDO }.associate { it.id to (it.problem ?: "refused by the server") }
+
+    /** Send what is queued now; the sync worker does the same when the phone is offline or the app is gone. */
+    suspend fun syncTraining() { train.sync() }
+
+    /** An offline-queued voice repeat that came back HTTP 409 session_conflict on sync. */
+    fun repeatConflict(rec: Utterance): PendingRepeatConflict? {
+        val f = rec.filed
+        if (rec.final?.destination != Destination.HEALTH_SESSION_REPEAT) return null
+        if (f.via != FiledVia.TRAINING || f.state != FiledState.PENDING) return null
+        val ref = f.ref ?: return null
+        return train.repeatConflict(ref)
+    }
+
+    fun clearRepeatConflictsForUtterance(utteranceId: String) {
+        train.repeatConflicts()
+            .filter { it.request.utteranceId == utteranceId }
+            .forEach { train.removeRepeatConflict(it.request.repeatId) }
     }
 
     // ------------------------------------------------------------ health
@@ -220,6 +318,34 @@ class Filer(
         if (!rec.shown) return FileOutcome.Ask("Tap to file this note.")
         val text = p.s("text") ?: rec.transcript.text.trim().ifBlank { null } ?: return FileOutcome.Ask("What is the note?")
         return event(rec, "note", null, text, null)
+    }
+
+    private fun fileRepeat(rec: Utterance, p: JsonObject, replace: Boolean): FileOutcome {
+        val letter = p.s("session_letter")?.uppercase()?.takeIf { it == "A" || it == "B" }
+            ?: return FileOutcome.Ask(SessionRepeatGrammar.ASK_WHICH_SESSION)
+        // A day he did not say is asked for, never assumed to be today.
+        val dateStr = p.s("local_date") ?: return FileOutcome.Ask(SessionRepeatGrammar.ASK_WHICH_DAY)
+        val targetDate = runCatching { LocalDate.parse(dateStr) }.getOrNull()
+            ?: return FileOutcome.Failed("invalid repeat date")
+        val maxDate = runCatching { LocalDate.parse(rec.localDate) }.getOrNull()
+        if (maxDate != null && targetDate.isAfter(maxDate)) {
+            return FileOutcome.Failed("cannot log a future session")
+        }
+        val at = store.nowText()
+        val id = repeatId(rec, replace)
+        val row = RepeatRequest(
+            repeatId = id,
+            localDate = targetDate.toString(),
+            sessionLetter = letter,
+            entry = "voice",
+            confirmOverwrite = replace,
+            utteranceId = rec.utteranceId,
+        )
+        // A conflict held under this very id was an answer, not a queued line: his tap sends it again.
+        if (train.repeatConflict(id) != null) { train.appendRepeat(row); onTrainAppend() }
+        else if (train.appendOnce(listOf(OutboxLine.of(row)))) onTrainAppend()
+        clearRepeatConflictsForUtterance(rec.utteranceId)
+        return FileOutcome.Done(Filed(FiledState.PENDING, FiledVia.TRAINING, id, null, null, at))
     }
 
     private fun event(rec: Utterance, kind: String, item: String?, text: String?, exerciseId: String?): FileOutcome {
@@ -345,6 +471,27 @@ class Filer(
                 kind, ordinal.toString())
                 .joinToString("|")
             return java.util.UUID.nameUUIDFromBytes(seed.toByteArray(Charsets.UTF_8)).toString()
+        }
+
+        /**
+         * Deterministic lowercase UUID4 for a voice whole-session repeat so
+         * retries are idempotent and strict UUID4 validators accept repeat_id.
+         */
+        fun repeatId(rec: Utterance, overwrite: Boolean = false): String {
+            val c = rec.correction
+            val seed = listOf(
+                rec.utteranceId,
+                c.kind,
+                c.at ?: "",
+                c.from?.destination ?: "",
+                rec.final?.destination ?: "",
+                if (overwrite) "repeat_overwrite" else "repeat",
+            ).joinToString("|")
+            val digest = MessageDigest.getInstance("SHA-256").digest(seed.toByteArray(Charsets.UTF_8))
+            digest[6] = ((digest[6].toInt() and 0x0f) or 0x40).toByte()
+            digest[8] = ((digest[8].toInt() and 0x3f) or 0x80).toByte()
+            val hex = (0 until 16).joinToString("") { i -> "%02x".format(digest[i]) }
+            return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20, 32)}"
         }
     }
 

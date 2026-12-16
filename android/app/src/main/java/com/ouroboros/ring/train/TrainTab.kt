@@ -30,7 +30,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,6 +45,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ouroboros.ring.audio.SpeechOut
 import com.ouroboros.ring.capture.CaptureController
 import com.ouroboros.ring.capture.CaptureEvent
@@ -55,6 +60,7 @@ import com.ouroboros.ring.journal.SpeechIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -82,12 +88,21 @@ fun TrainTab() {
     val intake = remember { VoiceIntake(repo, parser) }
     val capture = remember { CaptureController.get(context) }
     val micState by capture.state.collectAsState()
+    val intakeController = remember { IntakeController.get(context) }
+    val sender = remember { RepeatSender.get(context) }
+    val senderChanges by sender.changes.collectAsState()
+    val activations by intakeController.activations.collectAsState()
+    val intakeState by intakeController.state.collectAsState()
 
     var view by remember { mutableStateOf<TodayView?>(null) }
     var pending by remember { mutableStateOf<List<OutboxLine>>(emptyList()) }
     /** Sets this phone logged today: acknowledged (logged file) and still in the outbox. */
     var localSets by remember { mutableStateOf<List<TrainSetRow>>(emptyList()) }
-    var rejectedCount by remember { mutableIntStateOf(0) }
+    var refusedRows by remember { mutableIntStateOf(0) }
+    var repeatConflicts by remember { mutableStateOf<List<PendingRepeatConflict>>(emptyList()) }
+    var repeatLogs by remember { mutableStateOf<List<RepeatStatus>>(emptyList()) }
+    var refusedRepeats by remember { mutableStateOf<List<RefusedRepeat>>(emptyList()) }
+    var repeatDraft by remember { mutableStateOf<RepeatSheetDraft?>(null) }
     var reload by remember { mutableIntStateOf(0) }
 
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -103,13 +118,24 @@ fun TrainTab() {
     var starting by remember { mutableStateOf(false) }
     var resumed by remember { mutableStateOf(false) }
 
-    LaunchedEffect(reload) {
+    LaunchedEffect(reload, senderChanges, activations) {
         withContext(Dispatchers.IO) {
             val v = repo.cachedView(LocalDate.now())
             val p = repo.pending()
             val l = repo.localSets(LocalDate.now().toString())
-            val r = repo.rejectedCount()
-            withContext(Dispatchers.Main) { view = v; pending = p; localSets = l; rejectedCount = r }
+            val r = repo.refusedRowCount()
+            val rc = repo.repeatConflicts()
+            val logs = repo.repeatStatuses()
+            val rr = repo.refusedRepeats()
+            withContext(Dispatchers.Main) {
+                view = v
+                pending = p
+                localSets = l
+                refusedRows = r
+                repeatConflicts = rc
+                repeatLogs = logs
+                refusedRepeats = rr
+            }
         }
     }
     LaunchedEffect(Unit) {
@@ -117,12 +143,31 @@ fun TrainTab() {
         TrainSyncWorker.enqueue(context)
     }
     LaunchedEffect(Unit) {
-        TrainSyncWorker.state(context).collect { reload++ }
+        TrainSyncWorker.state(context).collect {
+            // A pass of the worker ended or began: the voice cards of whole-session logs follow what it did.
+            capture.reconcile()
+            reload++
+        }
     }
-    // A confirm card that vanished (rotation, tab switch, process death) comes back as it was.
+    // Confirm cards and open sheets that vanished (rotation, tab switch, process death) come back as they were.
     LaunchedEffect(Unit) {
-        val saved = withContext(Dispatchers.IO) { repo.openDraft() }
+        val (saved, savedRepeat) = withContext(Dispatchers.IO) {
+            repo.openDraft() to repo.repeatSheetDraft()
+        }
         if (saved != null && saved.hasCard && draft == null) draft = saved.toDraft()
+        if (savedRepeat != null && repeatDraft == null) repeatDraft = savedRepeat
+        intakeController.load()
+        if (intakeController.state.value.let { it.isOpen && it.profileView == null }) intakeController.act { refreshProfile() }
+    }
+    // What he typed is written shortly after he stops, and at once when the app or the tab goes away.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, intakeController) {
+        val observer = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_STOP) intakeController.flush() }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            intakeController.flush()
+        }
     }
 
     var micGranted by remember {
@@ -487,21 +532,44 @@ fun TrainTab() {
                         view = view,
                         loggedCount = { loggedFor(it).size },
                         pendingCount = pending.size,
-                        rejectedCount = rejectedCount,
+                        refusedRows = refusedRows,
                         pendingEvents = pendingEvents,
+                        repeatConflicts = repeatConflicts,
+                        repeatLogs = repeatLogs,
+                        refusedRepeats = refusedRepeats,
                         starting = starting,
                         stretchEnded = stretchEnded,
                         stretchFailed = stretchFailed,
                         onStretchEnded = { stretchEnded = true },
                         onStretchFailed = { stretchFailed = true },
                         onOpen = { openId = it },
+                        onOpenRepeatSheet = {
+                            if (repeatDraft == null) {
+                                val next = defaultRepeatDraft(view?.today, LocalDate.now())
+                                repeatDraft = next
+                                scope.launch(Dispatchers.IO) { repo.saveRepeatSheetDraft(next) }
+                            }
+                        },
+                        onOpenAdjustSheet = {
+                            val hint = if (view?.today == null) "setup" else "edit"
+                            intakeController.act { open(hint) }
+                        },
+                        onReplaceConflict = { sender.replace(it) },
+                        onDismissConflict = { sender.drop(it) },
+                        onUndoRepeat = { sender.undo(it) },
+                        onCloseRepeat = { sender.close(it) },
+                        onRetryRepeats = { sender.retry() },
+                        onSendRefusedAgain = { sender.sendAgain(it) },
+                        onDropRefused = { sender.close(it) },
                         onStart = {
-                            starting = true
-                            scope.launch {
-                                val v = repo.today(LocalDate.now(), start = true)
-                                starting = false
-                                if (v.source == TodaySource.FRESH) view = v
-                                else message = "Starting a session today needs a connection to the server."
+                            if (!starting) {
+                                starting = true
+                                scope.launch {
+                                    val v = withContext(Dispatchers.IO) { repo.today(LocalDate.now(), start = true) }
+                                    starting = false
+                                    if (v.source == TodaySource.FRESH) view = v
+                                    else message = "Starting a session today needs a connection to the server."
+                                }
                             }
                         },
                         onDone = { item -> store(listOf(OutboxLine.of(event("done", item, "tap")))) },
@@ -551,6 +619,31 @@ fun TrainTab() {
                 onCancel = { cancel() },
             )
         }
+        repeatDraft?.let { rd ->
+            RepeatSessionSheet(
+                draft = rd,
+                today = LocalDate.now(),
+                repo = repo,
+                onDraftChange = { next ->
+                    repeatDraft = next
+                    scope.launch(Dispatchers.IO) { repo.saveRepeatSheetDraft(next) }
+                },
+                onSubmit = { req ->
+                    sender.log(req)
+                    repeatDraft = null
+                },
+                onClose = {
+                    repeatDraft = null
+                    scope.launch(Dispatchers.IO) { repo.saveRepeatSheetDraft(null) }
+                },
+            )
+        }
+        if (intakeState.isOpen) {
+            AdjustProgramSheet(
+                controller = intakeController,
+                onClose = { intakeController.close() },
+            )
+        }
     }
 }
 
@@ -559,14 +652,26 @@ private fun TodayList(
     view: TodayView?,
     loggedCount: (String) -> Int,
     pendingCount: Int,
-    rejectedCount: Int,
+    refusedRows: Int,
     pendingEvents: List<TrainEventRow>,
+    repeatConflicts: List<PendingRepeatConflict>,
+    repeatLogs: List<RepeatStatus>,
+    refusedRepeats: List<RefusedRepeat>,
     starting: Boolean,
     stretchEnded: Boolean,
     stretchFailed: Boolean,
     onStretchEnded: () -> Unit,
     onStretchFailed: () -> Unit,
     onOpen: (String) -> Unit,
+    onOpenRepeatSheet: () -> Unit,
+    onOpenAdjustSheet: () -> Unit,
+    onReplaceConflict: (PendingRepeatConflict) -> Unit,
+    onDismissConflict: (PendingRepeatConflict) -> Unit,
+    onUndoRepeat: (RepeatStatus) -> Unit,
+    onCloseRepeat: (RepeatStatus) -> Unit,
+    onRetryRepeats: () -> Unit,
+    onSendRefusedAgain: (RefusedRepeat) -> Unit,
+    onDropRefused: (RefusedRepeat) -> Unit,
     onStart: () -> Unit,
     onDone: (String) -> Unit,
 ) {
@@ -600,9 +705,101 @@ private fun TodayList(
             Text("$pendingCount waiting to sync", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (rejectedCount > 0) {
-            Text("$rejectedCount rows the server refused are kept on this phone",
+        if (refusedRows > 0) {
+            Text("$refusedRows rows the server refused are kept on this phone",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(onClick = onOpenRepeatSheet, modifier = Modifier.weight(1f)) {
+                Text("Log a whole session")
+            }
+            OutlinedButton(onClick = onOpenAdjustSheet, modifier = Modifier.weight(1f)) {
+                Text("Adjust program")
+            }
+        }
+
+        // Each button answers once: the card leaves with the next read of the files.
+        val answered = remember(repeatConflicts, repeatLogs, refusedRepeats) { mutableStateListOf<String>() }
+        repeatConflicts.forEach { c ->
+            val open = c.request.repeatId !in answered
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Session ${c.request.sessionLetter} on ${c.request.localDate} needs your decision",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Text(
+                        c.plainMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { answered += c.request.repeatId; onReplaceConflict(c) },
+                            enabled = open,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Replace with Session ${c.request.sessionLetter}")
+                        }
+                        OutlinedButton(
+                            onClick = { answered += c.request.repeatId; onDismissConflict(c) },
+                            enabled = open,
+                        ) {
+                            Text("Drop")
+                        }
+                    }
+                }
+            }
+        }
+
+        repeatLogs.forEach { log ->
+            // An undone log says so for a few seconds, then its banner goes.
+            if (log.state == RepeatStatus.State.UNDONE) key(log.repeatId) {
+                LaunchedEffect(log.repeatId) { delay(UNDONE_SHOWN_MS); onCloseRepeat(log) }
+            }
+            val container = if (log.blocked) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer
+            val buttons: @Composable () -> Unit = {
+                if (log.blocked) Button(onClick = onRetryRepeats) { Text("Try again") }
+                if (log.state == RepeatStatus.State.WAITING || log.state == RepeatStatus.State.LOGGED) {
+                    OutlinedButton(
+                        onClick = { answered += log.repeatId; onUndoRepeat(log) },
+                        enabled = log.repeatId !in answered,
+                    ) { Text("Undo") }
+                }
+                if (log.state == RepeatStatus.State.LOGGED) TextButton(onClick = { onCloseRepeat(log) }) { Text("OK") }
+            }
+            Card(colors = CardDefaults.cardColors(containerColor = container)) {
+                // The reason of one that is stuck needs the whole width; its buttons go below.
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(log.line, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        if (!log.blocked) buttons()
+                    }
+                    if (log.blocked) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { buttons() }
+                }
+            }
+        }
+
+        refusedRepeats.forEach { r ->
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                val open = r.repeatId !in answered
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(r.line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onErrorContainer)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (r.canSend) {
+                            Button(
+                                onClick = { answered += r.repeatId; onSendRefusedAgain(r) },
+                                enabled = open,
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Send again") }
+                        }
+                        OutlinedButton(onClick = { answered += r.repeatId; onDropRefused(r) }, enabled = open) { Text("Drop") }
+                    }
+                }
+            }
         }
 
         if (today == null) {
@@ -688,6 +885,9 @@ private fun TodayList(
         Spacer(Modifier.height(16.dp))
     }
 }
+
+/** How long the banner of an undone session log stays. */
+private const val UNDONE_SHOWN_MS = 6_000L
 
 private fun num(v: Double?): String = if (v == null) "-" else LoadSteps.show(v)
 

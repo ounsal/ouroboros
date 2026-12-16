@@ -12,6 +12,19 @@
              outbox would replay a task) and the Floor cache. Never leaves the phone. -->
         <exclude domain="file" path="capture" />
         <exclude domain="file" path="capture/floor.json" />
+        <!-- Training log, outbox and program conversation: health data, never leaves the phone. -->
+        <exclude domain="file" path="train_draft.json" />
+        <exclude domain="file" path="train_intake_draft.json" />
+        <exclude domain="file" path="train_logged.jsonl" />
+        <exclude domain="file" path="train_outbox.jsonl" />
+        <exclude domain="file" path="train_profile_cache.json" />
+        <exclude domain="file" path="train_rejected.jsonl" />
+        <exclude domain="file" path="train_repeat_conflicts.json" />
+        <exclude domain="file" path="train_repeat_draft.json" />
+        <exclude domain="file" path="train_repeat_last.json" />
+        <exclude domain="file" path="train_repeat_undone.json" />
+        <exclude domain="file" path="train_route_drafts.json" />
+        <exclude domain="file" path="train_today.json" />
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
         <include .../>
         <exclude .../>
@@ -21,5 +34,18 @@
         <exclude domain="file" path="datastore/health_sync.preferences_pb" />
         <exclude domain="file" path="capture" />
         <exclude domain="file" path="capture/floor.json" />
+        <!-- Training log, outbox and program conversation: health data, never leaves the phone. -->
+        <exclude domain="file" path="train_draft.json" />
+        <exclude domain="file" path="train_intake_draft.json" />
+        <exclude domain="file" path="train_logged.jsonl" />
+        <exclude domain="file" path="train_outbox.jsonl" />
+        <exclude domain="file" path="train_profile_cache.json" />
+        <exclude domain="file" path="train_rejected.jsonl" />
+        <exclude domain="file" path="train_repeat_conflicts.json" />
+        <exclude domain="file" path="train_repeat_draft.json" />
+        <exclude domain="file" path="train_repeat_last.json" />
+        <exclude domain="file" path="train_repeat_undone.json" />
+        <exclude domain="file" path="train_route_drafts.json" />
+        <exclude domain="file" path="train_today.json" />
     </device-transfer>
 </data-extraction-rules>

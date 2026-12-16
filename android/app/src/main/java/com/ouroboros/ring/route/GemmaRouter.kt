@@ -8,6 +8,7 @@ import com.ouroboros.ring.bigbrain.ProjectEntry
 import com.ouroboros.ring.bigbrain.RouterName
 import com.ouroboros.ring.journal.JournalParser
 import com.ouroboros.ring.readout.GemmaInference
+import com.ouroboros.ring.train.SessionRepeatGrammar
 import com.ouroboros.ring.train.SetGrammar
 import com.ouroboros.ring.train.SetLlm
 import kotlinx.serialization.json.Json
@@ -121,6 +122,34 @@ class GemmaRouter(
                 val text = payload.s("text") ?: input.transcript.trim()
                 out(dest, buildJsonObject { put("text", text) }, text.isNotBlank())
             }
+            Destination.HEALTH_SESSION_REPEAT -> {
+                // The model only proposes. Its letter and day must be the ones in his words, else the card asks;
+                // and it never files by itself (complete is false), so the card waits for his tap.
+                val said = SessionRepeatGrammar.spoken(input.transcript, input.today)
+                val letter = payload.s("session_letter")?.uppercase()
+                val date = payload.s("local_date")
+                val problem = said.ask ?: when {
+                    date != null && date != said.date.toString() -> SessionRepeatGrammar.ASK_WHICH_DAY
+                    letter != null && letter != said.letter -> SessionRepeatGrammar.ASK_WHICH_SESSION
+                    else -> null
+                }
+                if (problem != null) {
+                    RouteDecision(
+                        RouterName.GEMMA,
+                        Router.output(Destination.UNCLEAR, null, JsonObject(emptyMap()), conf, problem),
+                        false,
+                    )
+                } else {
+                    out(
+                        dest,
+                        buildJsonObject {
+                            put("session_letter", said.letter)
+                            put("local_date", said.date.toString())
+                        },
+                        false,
+                    )
+                }
+            }
             Destination.TASK -> {
                 val title = payload.s("title")?.let { RulesRouter.sentence(it) }
                 val due = payload.s("due")?.takeIf { DATE.matches(it) && runCatching { LocalDate.parse(it) }.isSuccess }
@@ -155,12 +184,13 @@ class GemmaRouter(
 
         /** Fixed few-shot template. Its sha256 goes on every gemma record and call. */
         val PROMPT_TEMPLATE: String = """
-            You route one short voice note from Oltac to ONE place and return ONE JSON object, nothing else.
+            You route one short voice note from the owner to ONE place and return ONE JSON object, nothing else.
             Schema: {"destination": string, "project_id": string|null, "payload": object, "confidence": number 0..1, "ask": string|null}
             destination is one of:
             health_set: a gym set he did. payload {"exercise","sets","reps","load_value","unit":"kg"|"lb","rir","distance_m"}; rir is reps left in reserve.
             health_day: a daily health item done or missed. payload {"kind":"done"|"missed","item":"warmup"|"stretch"|"walk"|"steps"|"strength","text"}
             health_note: a note about his body or training. payload {"text"}
+            health_session_repeat: a whole gym session he already did, same as last time; never one he did not do or plans to do. payload {"session_letter":"A"|"B","local_date":"YYYY-MM-DD"}
             task: something to do. payload {"title","due":"YYYY-MM-DD"|null,"notes":null}
             project_note: a short note for one project. payload {"text"}
             project_dictation: he wants to dictate at length for one project. payload {"wants_requests":true|false|null}
@@ -174,8 +204,8 @@ class GemmaRouter(
             EXAMPLE OUTPUT: {"destination":"task","project_id":null,"payload":{"title":"Call the accountant about the filing","due":"<the date of friday>","notes":null},"confidence":0.9,"ask":null}
             EXAMPLE INPUT: "for pusula ask the pilot school for the october numbers"
             EXAMPLE OUTPUT: {"destination":"project_note","project_id":"pusula","payload":{"text":"Ask the pilot school for the October numbers."},"confidence":0.85,"ask":null}
-            EXAMPLE INPUT: "my left knee hurts on the way down"
-            EXAMPLE OUTPUT: {"destination":"health_note","project_id":null,"payload":{"text":"my left knee hurts on the way down"},"confidence":0.8,"ask":null}
+            EXAMPLE INPUT: "slept badly and the warm up felt slow"
+            EXAMPLE OUTPUT: {"destination":"health_note","project_id":null,"payload":{"text":"slept badly and the warm up felt slow"},"confidence":0.8,"ask":null}
             EXAMPLE INPUT: "the thing from yesterday"
             EXAMPLE OUTPUT: {"destination":"unclear","project_id":null,"payload":{},"confidence":0.2,"ask":"Is that a task, a note for a project, or health?"}
         """.trimIndent()

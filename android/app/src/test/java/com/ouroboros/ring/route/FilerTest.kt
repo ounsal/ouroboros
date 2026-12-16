@@ -15,6 +15,8 @@ import com.ouroboros.ring.bigbrain.Utterance
 import com.ouroboros.ring.bigbrain.decodeContract
 import com.ouroboros.ring.health.PostResult
 import com.ouroboros.ring.train.ComplianceBody
+import com.ouroboros.ring.train.RepeatRequest
+import com.ouroboros.ring.train.SessionRepeatGrammar
 import com.ouroboros.ring.train.SetsBody
 import com.ouroboros.ring.train.TrainApi
 import com.ouroboros.ring.train.TrainRepo
@@ -45,6 +47,7 @@ class FilerTest {
         override suspend fun today(date: String, start: Boolean) = api.today(date, start)
         override suspend fun postSets(body: SetsBody) = api.postSets(body)
         override suspend fun postCompliance(body: ComplianceBody) = api.postCompliance(body)
+        override suspend fun postRepeat(body: RepeatRequest) = api.postRepeat(body)
     }, clock) }
     private val filer by lazy { Filer(store, train, { RouteKit.ctx() }) }
 
@@ -132,7 +135,7 @@ class FilerTest {
         assertEquals(ev.eventId, o.filed.ref)
         assertEquals(day.utteranceId, train.pending().mapNotNull { it.parse }.single().parseId)
 
-        val note = FinalRoute(Destination.HEALTH_NOTE, null, obj("""{"text":"left knee sore"}"""))
+        val note = FinalRoute(Destination.HEALTH_NOTE, null, obj("""{"text":"the gym was loud"}"""))
         val unseen = ready("utterance_short_set.json", note, shown = false)
         assertTrue(filer.file(unseen, null) is FileOutcome.Ask)
         val seen = ready("utterance_short_set.json", note, shown = true)
@@ -233,5 +236,49 @@ class FilerTest {
         val failed = filer.reconcile(second.copy(filed = f2), "t")!!
         assertEquals(FiledState.FAILED, failed.state)
         assertTrue(failed.error!!.contains("unknown exercise"))
+    }
+
+    @Test fun session_repeat_files_deterministic_uuid4_once_and_refuses_future_dates() = runTest {
+        val uuid4 = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        val rec = ready(
+            "utterance_short_set.json",
+            FinalRoute(Destination.HEALTH_SESSION_REPEAT, null, obj("""{"session_letter":"A","local_date":"2026-12-11"}""")),
+        )
+        val first = filer.file(rec, null) as FileOutcome.Done
+        val replay = filer.file(rec, null) as FileOutcome.Done
+        assertEquals(first.filed.ref, replay.filed.ref)
+        assertTrue("repeat_id must be a lowercase UUID4", uuid4.matches(first.filed.ref!!))
+        val queued = train.pendingRepeats().single()
+        assertEquals(first.filed.ref, queued.repeatId)
+        assertEquals("A", queued.sessionLetter)
+        assertEquals("2026-12-11", queued.localDate)
+        assertEquals("voice", queued.entry)
+        assertFalse(queued.confirmOverwrite)
+        assertEquals(rec.utteranceId, queued.utteranceId)
+
+        // Future date in payload is refused without queuing.
+        val future = ready(
+            "utterance_short_set.json",
+            FinalRoute(Destination.HEALTH_SESSION_REPEAT, null, obj("""{"session_letter":"A","local_date":"2026-12-20"}""")),
+        )
+        assertTrue(filer.file(future, null) is FileOutcome.Failed)
+        assertEquals(1, train.pendingRepeats().size)
+    }
+
+    @Test fun a_repeat_without_a_day_asks_and_the_record_never_gives_the_permission_to_replace() {
+        val noDay = ready(
+            "utterance_short_set.json",
+            FinalRoute(Destination.HEALTH_SESSION_REPEAT, null, obj("""{"session_letter":"A","local_date":null}""")),
+        )
+        assertEquals("a day he did not say is never today", FileOutcome.Ask(SessionRepeatGrammar.ASK_WHICH_DAY), filer.file(noDay, null))
+        assertTrue(train.pending().isEmpty())
+
+        val stored = ready(
+            "utterance_short_set.json",
+            FinalRoute(Destination.HEALTH_SESSION_REPEAT, null,
+                obj("""{"session_letter":"A","local_date":"2026-12-11","confirm_overwrite":true}""")),
+        )
+        filer.file(stored, null)
+        assertFalse("only his tap replaces a session", train.pendingRepeats().single().confirmOverwrite)
     }
 }

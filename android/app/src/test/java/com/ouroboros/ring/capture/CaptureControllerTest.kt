@@ -24,11 +24,21 @@ import com.ouroboros.ring.bigbrain.decodeContract
 import com.ouroboros.ring.bigbrain.encodeContract
 import com.ouroboros.ring.route.CardState
 import com.ouroboros.ring.route.Filer
+import com.ouroboros.ring.route.RouteCard
 import com.ouroboros.ring.route.RouteKit
 import com.ouroboros.ring.route.Router
 import com.ouroboros.ring.route.RulesRouter
+import com.ouroboros.ring.health.PostResult
+import com.ouroboros.ring.train.ComplianceBody
+import com.ouroboros.ring.train.RepeatPreviewRequest
+import com.ouroboros.ring.train.RepeatRequest
+import com.ouroboros.ring.train.RepeatUndoRequest
+import com.ouroboros.ring.train.SessionRepeatGrammar
 import com.ouroboros.ring.train.SetLlm
+import com.ouroboros.ring.train.SetsBody
+import com.ouroboros.ring.train.TrainApi
 import com.ouroboros.ring.train.TrainRepo
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -100,19 +110,24 @@ class CaptureControllerTest {
         val screens: ScreenVoices,
     )
 
-    private fun TestScope.kit(config: PhoneConfig = RouteKit.config, llm: SetLlm? = null): Kit {
+    private fun TestScope.kit(
+        config: PhoneConfig = RouteKit.config,
+        llm: SetLlm? = null,
+        trainApi: TrainApi = RouteKit.NoServer,
+    ): Kit {
         val clock = { base.plusMillis(testScheduler.currentTime) }
         val store = CaptureStore(File(tmp.root, "capture"), clock)
         store.saveConfig(PhoneConfig.serializer().encodeContract(config))
-        val train = TrainRepo(tmp.root, RouteKit.NoServer, clock)
+        val train = TrainRepo(tmp.root, trainApi, clock)
         val screens = ScreenVoices()
         val ctx = { RouteKit.ctx() }
-        val router = Router(screens, RulesRouter(), { llm?.let { com.ouroboros.ring.route.GemmaRouter(it, clock) } }, ctx, clock = clock)
+        val rules = RulesRouter(dueLetter = { d -> train.dueLetterFor(d) })
+        val router = Router(screens, rules, { llm?.let { com.ouroboros.ring.route.GemmaRouter(it, clock) } }, ctx, clock = clock)
         val filer = Filer(store, train, ctx)
         val mic = FakeMic()
         val hooks = FakeHooks()
         val c = CaptureController(
-            store = store, router = router, filer = filer, screens = screens, rules = RulesRouter(),
+            store = store, router = router, filer = filer, screens = screens, rules = rules,
             grammarContext = ctx, scope = backgroundScope, io = UnconfinedTestDispatcher(testScheduler),
             clock = clock, zone = { ZoneOffset.UTC }, versionCode = 7, mic = mic, hooks = hooks,
         )
@@ -454,7 +469,7 @@ class CaptureControllerTest {
 
     @Test fun with_no_model_the_rules_still_make_a_card_and_the_rest_asks() = runTest {
         val k = kit(llm = null)
-        val other = k.controller.onUtterance(said("the thing about the left knee"))!!
+        val other = k.controller.onUtterance(said("the thing about the red bike"))!!
         assertEquals(RouteMode.ASK, other.route.mode)
         k.controller.markShown(other.utteranceId)
         assertEquals(CardState.Ask, k.controller.card(other.utteranceId)!!.state)
@@ -641,7 +656,7 @@ class CaptureControllerTest {
 
     @Test fun when_routing_fails_after_a_restart_the_card_offers_reroute_and_drop() = runTest {
         val k = kit()
-        val c = said("the thing about the left knee", audio = k.wav(1_500, 3_000))
+        val c = said("the thing about the red bike", audio = k.wav(1_500, 3_000))
         k.store.save(heardRecord(c, ZoneOffset.UTC, 7), listOf(audioOpFor(k.store, c.utteranceId, c.audio!!)))
         val k2 = kit()
         k2.screens.register("capture", object : ScreenVoice {
@@ -1028,5 +1043,442 @@ class CaptureControllerTest {
         assertEquals(rec.utteranceId, moved.utteranceId)
         assertEquals("the text first sent, never one rebuilt from the transcript", note, moved.text)
         assertEquals(note, k.store.record(rec.utteranceId)!!.final!!.payload["text"]!!.jsonPrimitive.content)
+    }
+
+    // ------------------------------------------------------------ v4 whole-session repeat
+
+    private class ScriptedRepeatApi : TrainApi {
+        var online = true
+        /** Set: a commit that arrived waits here for its answer. */
+        var gate: CompletableDeferred<Unit>? = null
+        var previewBody: String = """
+            {"schema":"training_repeat_preview/1","local_date":"2026-12-11","session_letter":"A","program_version":2,
+             "source_date":"2026-12-05","source_kind":"prior_session","source_complete":true,"already_logged_count":0,
+             "already_complete":false,"sets_to_log":[
+               {"exercise_id":"kettlebell_swing","exercise_name":"Kettlebell swing","measure":"reps","per_side":false,
+                "source":"targets","sets":[{"set_index":1,"load_value":null,"unit":"kg","reps":15,"distance_m":null,"rir":3}]}
+             ],"total_sets_to_log":1,"skipped_exercises":[],"needs_load":["kettlebell_swing"],
+             "conflict":null,"next_session_after":{"date":"2026-12-14","kind":"B"}}
+        """.trimIndent()
+        var todayBody: String = """
+            {"schema":"training_today/1","date":"2026-12-14","program_version":2,"kind":"B","exercises":[],"daily":[]}
+        """.trimIndent()
+        var postRepeatResult: (RepeatRequest) -> PostResult = { req ->
+            PostResult.Ok(
+                """{"schema":"training_repeat_response/1","repeat_id":"${req.repeatId}","local_date":"${req.localDate}",
+                    "session_letter":"${req.sessionLetter}","program_version":2,"source_date":"2026-12-05",
+                    "source_kind":"prior_session","stored":4,"duplicate":false,"already_complete":false,
+                    "set_ids":["11111111-1111-5111-8111-111111111111"],"rederived_days":[],
+                    "next_session":{"date":"2026-12-16","kind":"A","program_version":2,"week_index":2,"deload":false}}""",
+            )
+        }
+        /** Set: what the preview answers instead of [previewBody]. */
+        var previewResult: PostResult? = null
+        val previews = mutableListOf<RepeatPreviewRequest>()
+        val commits = mutableListOf<RepeatRequest>()
+        val undos = mutableListOf<RepeatUndoRequest>()
+
+        override suspend fun today(date: String, start: Boolean): PostResult =
+            if (!online) PostResult.NetworkError("offline") else PostResult.Ok(todayBody)
+
+        override suspend fun postSets(body: SetsBody): PostResult = PostResult.Ok("{}")
+        override suspend fun postCompliance(body: ComplianceBody): PostResult = PostResult.Ok("{}")
+
+        override suspend fun previewRepeat(body: RepeatPreviewRequest): PostResult {
+            if (!online) return PostResult.NetworkError("offline")
+            previews += body
+            return previewResult ?: PostResult.Ok(previewBody)
+        }
+
+        override suspend fun postRepeat(body: RepeatRequest): PostResult {
+            if (!online) return PostResult.NetworkError("offline")
+            commits += body
+            gate?.await()
+            return postRepeatResult(body)
+        }
+
+        override suspend fun undoRepeat(body: RepeatUndoRequest): PostResult {
+            if (!online) return PostResult.NetworkError("offline")
+            undos += body
+            return PostResult.Ok(
+                """{"schema":"training_repeat_undo_response/1","repeat_id":"${body.repeatId}",
+                    "local_date":"2026-12-11","voided":4,"already_undone":false,"rederived_days":[],
+                    "next_session":{"date":"2026-12-14","kind":"A","program_version":2,"week_index":2,"deload":false}}""",
+            )
+        }
+    }
+
+    @Test fun voice_repeat_previews_auto_files_after_10s_and_supports_pre_and_post_send_undo() = runTest {
+        val api = ScriptedRepeatApi()
+        val k = kit(trainApi = api)
+        k.screens.register(ScreenVoices.TRAIN, RouteKit.trainVoice(RouteKit.plan(session = true)))
+
+        // 1. Pre-send 10s undo on Train screen cancels before anything reaches TrainRepo or leaves phone.
+        val cancelled = k.controller.onUtterance(said("repeat last A", RouteKit.train))!!
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, cancelled.final!!.destination)
+        assertEquals(RouteMode.AUTO, cancelled.route.mode)
+        assertTrue(k.controller.previewLine(cancelled.utteranceId)!!.contains("Kettlebell swing"))
+        k.controller.markShown(cancelled.utteranceId)
+        advanceTimeBy(4_000); runCurrent()
+        assertTrue(k.train.pending().isEmpty())
+        assertTrue(k.controller.undo(cancelled.utteranceId))
+        advanceTimeBy(20_000); runCurrent()
+        assertTrue(k.train.pending().isEmpty())
+        assertTrue(api.commits.isEmpty())
+        assertEquals(CardState.Undone, k.controller.card(cancelled.utteranceId)!!.state)
+
+        // 2. Global mic: files after 10s, syncs to server, and post-send undo calls /training/session/repeat/undo.
+        val filed = k.controller.onUtterance(said("did session A Friday, same as last time", RouteKit.capture))!!
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, filed.final!!.destination)
+        assertEquals("A", filed.final!!.payload["session_letter"]!!.jsonPrimitive.content)
+        assertEquals("2026-12-11", filed.final!!.payload["local_date"]!!.jsonPrimitive.content)
+        assertEquals(RouteMode.AUTO, filed.route.mode)
+        k.controller.markShown(filed.utteranceId)
+        advanceTimeBy(10_000); runCurrent()
+
+        val queued = k.train.pendingRepeats().single()
+        assertEquals("2026-12-11", queued.localDate)
+        assertEquals("A", queued.sessionLetter)
+        k.train.sync()
+        k.controller.reconcile()
+        assertEquals(CardState.Landed, k.controller.card(filed.utteranceId)!!.state)
+        assertEquals(1, api.commits.size)
+
+        // Post-send undo calls /training/session/repeat/undo.
+        assertTrue(k.controller.undo(filed.utteranceId))
+        runCurrent()
+        assertEquals(listOf(queued.repeatId), api.undos.map { it.repeatId })
+        assertEquals(CardState.Undone, k.controller.card(filed.utteranceId)!!.state)
+    }
+
+    @Test fun voice_repeat_waits_for_tap_on_server_preview_conflict_or_unclear_letter_or_day() = runTest {
+        val api = ScriptedRepeatApi()
+        api.previewBody = """
+            {"schema":"training_repeat_preview/1","local_date":"2026-12-11","session_letter":"A","program_version":2,
+             "source_date":"2026-12-05","source_kind":"prior_session","source_complete":true,"already_logged_count":0,
+             "already_complete":false,"sets_to_log":[],"total_sets_to_log":4,"skipped_exercises":[],"needs_load":[],
+             "conflict":{"letter":"B","sets_logged":16,"full_session":true,"message":"2026-12-11 already has a full Session B (16 sets)."},
+             "next_session_after":{"date":"2026-12-14","kind":"B"}}
+        """.trimIndent()
+        val k = kit(trainApi = api)
+
+        // Conflict on server preview -> downgrades to TAP, never auto-files after 10s, shows plain conflict note.
+        val conflictRec = k.controller.onUtterance(said("did session A Friday, same as last time"))!!
+        assertEquals(RouteMode.TAP, conflictRec.route.mode)
+        k.controller.markShown(conflictRec.utteranceId)
+        advanceTimeBy(30_000); runCurrent()
+        assertTrue("must wait for his tap on a conflict", k.train.pending().isEmpty())
+        val card = k.controller.card(conflictRec.utteranceId)!!
+        assertEquals(CardState.NeedsTap, card.state)
+        assertEquals(RouteCard.REPLACE_AND_FILE, card.fileLabel)
+        assertTrue(card.note!!.contains("Session B"))
+
+        // His tap confirms overwrite.
+        assertTrue(k.controller.confirm(conflictRec.utteranceId, replace = true))
+        assertTrue(k.train.pendingRepeats().single().confirmOverwrite)
+
+        // Unclear letter ("same as last time" without letter) -> resolves due session B and waits for tap.
+        api.previewBody = api.previewBody.replace(
+            "\"conflict\":{\"letter\":\"B\",\"sets_logged\":16,\"full_session\":true,\"message\":\"2026-12-11 already has a full Session B (16 sets).\"}",
+            "\"conflict\":null",
+        )
+        k.train.today(java.time.LocalDate.parse("2026-12-14"))
+        val noLetter = k.controller.onUtterance(said("same as last time"))!!
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, noLetter.final!!.destination)
+        assertEquals("B", noLetter.final!!.payload["session_letter"]!!.jsonPrimitive.content)
+        assertEquals(RouteMode.TAP, noLetter.route.mode)
+        k.controller.markShown(noLetter.utteranceId)
+        advanceTimeBy(30_000); runCurrent()
+        assertEquals(1, k.train.pendingRepeats().size) // still only the earlier confirmed one
+
+        // Unclear day ("did session A the other day, same as last time") -> waits for tap.
+        val vagueDay = k.controller.onUtterance(said("did session A the other day, same as last time"))!!
+        assertEquals(RouteMode.TAP, vagueDay.route.mode)
+    }
+
+    @Test fun offline_voice_repeat_queues_and_409_comes_back_to_visible_card() = runTest {
+        val api = ScriptedRepeatApi()
+        api.online = false
+        val k = kit(trainApi = api)
+
+        val rec = k.controller.onUtterance(said("logged session A same as last time"))!!
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, rec.final!!.destination)
+        assertEquals(RouteMode.AUTO, rec.route.mode)
+        k.controller.markShown(rec.utteranceId)
+        advanceTimeBy(10_000); runCurrent()
+        assertEquals(1, k.train.pendingRepeats().size)
+
+        // Server comes back online and answers HTTP 409 session_conflict on sync.
+        api.online = true
+        api.postRepeatResult = { req ->
+            if (!req.confirmOverwrite) {
+                PostResult.Invalid(
+                    409,
+                    """{"error":"session_conflict","detail":"2026-12-14 already has Session B logged (17 sets)",
+                        "conflict":{"letter":"B","sets_logged":17,"full_session":true,"message":"2026-12-14 already has a full Session B (17 sets)."}}""",
+                )
+            } else {
+                PostResult.Ok(
+                    """{"schema":"training_repeat_response/1","repeat_id":"${req.repeatId}","local_date":"${req.localDate}",
+                        "session_letter":"${req.sessionLetter}","program_version":2,"source_date":"2026-12-05",
+                        "source_kind":"prior_session","stored":4,"duplicate":false,"already_complete":false,
+                        "set_ids":[],"rederived_days":[],"next_session":null}""",
+                )
+            }
+        }
+        k.train.sync()
+        assertEquals(1, k.train.repeatConflicts().size)
+
+        // Reconcile brings the 409 back to a visible NeedsTap card, never lost.
+        k.controller.reconcile()
+        val conflictCard = k.controller.card(rec.utteranceId)!!
+        assertEquals(CardState.NeedsTap, conflictCard.state)
+        assertEquals(RouteCard.REPLACE_AND_FILE, conflictCard.fileLabel)
+        assertTrue(conflictCard.note!!.contains("Session B"))
+
+        // Tapping Replace and file queues confirm_overwrite=true and lands cleanly.
+        assertTrue(k.controller.confirm(rec.utteranceId, replace = true))
+        k.train.sync()
+        k.controller.reconcile()
+        assertEquals(CardState.Landed, k.controller.card(rec.utteranceId)!!.state)
+        assertTrue(k.train.repeatConflicts().isEmpty())
+    }
+
+    /** A voice repeat whose 10 seconds ended with no network: its line is queued, nothing was sent. */
+    private suspend fun TestScope.queuedRepeat(k: Kit, api: ScriptedRepeatApi): Utterance {
+        api.online = false
+        val rec = k.controller.onUtterance(said("did session A Friday, same as last time"))!!
+        assertEquals(RouteMode.AUTO, rec.route.mode)
+        k.controller.markShown(rec.utteranceId)
+        advanceTimeBy(10_000); runCurrent()
+        assertEquals(1, k.train.pendingRepeats().size)
+        return rec
+    }
+
+    private fun Kit.card(rec: Utterance) = controller.card(rec.utteranceId)!!
+
+    @Test fun a_voice_repeat_is_not_lost_to_a_server_whose_date_is_behind() = runTest {
+        val api = ScriptedRepeatApi()
+        val behind = PostResult.Invalid(422, """{"error":"future_date","detail":"2026-12-14 is after today (2026-12-13)"}""")
+        api.previewResult = behind
+        val k = kit(trainApi = api)
+        val rec = k.controller.onUtterance(said("logged session A same as last time"))!!
+        assertEquals("no question about a day that is not ahead", RouteMode.AUTO, rec.route.mode)
+        k.controller.markShown(rec.utteranceId)
+        advanceTimeBy(10_000); runCurrent()
+        assertEquals(1, k.train.pendingRepeats().size)
+    }
+
+    @Test fun a_refused_voice_repeat_sent_again_from_the_tab_lands_on_its_card_too() = runTest {
+        val api = ScriptedRepeatApi()
+        val k = kit(trainApi = api)
+        val rec = queuedRepeat(k, api)
+        api.online = true
+        val ok = api.postRepeatResult
+        api.postRepeatResult = { PostResult.Unauthorized }
+        k.train.sync(); k.controller.reconcile()
+        assertEquals(CardState.Filing, k.card(rec).state)
+        assertTrue(k.card(rec).note, k.card(rec).note!!.contains("Not going through"))
+
+        api.postRepeatResult = { PostResult.Invalid(422, """{"error":"before_program_start","detail":"Too early."}""") }
+        k.train.sync(); k.controller.reconcile()
+        assertEquals(CardState.Failed, k.card(rec).state)
+
+        api.postRepeatResult = ok
+        val refused = k.train.refusedRepeats().single()
+        assertEquals(rec.utteranceId, refused.utteranceId)
+        val id = k.train.sendRefusedAgain(refused)!!
+        k.controller.onRepeatSentAgain(refused.utteranceId, refused.repeatId, id)
+        assertEquals(CardState.Filing, k.card(rec).state)
+        k.train.sync(); k.controller.reconcile()
+        assertEquals(CardState.Landed, k.card(rec).state)
+    }
+
+    @Test fun a_refused_voice_repeat_sent_again_lands_also_when_the_process_died_in_between() = runTest {
+        val api = ScriptedRepeatApi()
+        val first = kit(trainApi = api)
+        val rec = queuedRepeat(first, api)
+        api.online = true
+        val ok = api.postRepeatResult
+        api.postRepeatResult = { PostResult.Invalid(422, """{"error":"before_program_start","detail":"Too early."}""") }
+        first.train.sync(); first.controller.reconcile()
+        api.postRepeatResult = ok
+        first.train.sendRefusedAgain(first.train.refusedRepeats().single())
+
+        val k = kit(trainApi = api)
+        k.train.sync()
+        k.controller.reconcile(); k.controller.reconcile()
+        assertEquals(CardState.Landed, k.card(rec).state)
+    }
+
+    @Test fun a_queued_repeat_offers_undo_at_once_and_undo_sends_nothing() = runTest {
+        val api = ScriptedRepeatApi()
+        val k = kit(trainApi = api)
+        val rec = queuedRepeat(k, api)
+        assertEquals(CardState.Filing, k.card(rec).state)
+        assertTrue(k.card(rec).canUndo)
+
+        assertTrue(k.controller.undo(rec.utteranceId))
+        assertEquals(CardState.Undone, k.card(rec).state)
+        assertEquals("Undone. Nothing was sent.", RouteCard.undoneLine(k.card(rec).record))
+        api.online = true
+        k.train.sync(); k.controller.reconcile()
+        assertTrue(api.commits.isEmpty())
+        assertTrue(api.undos.isEmpty())
+        assertEquals(CardState.Undone, k.card(rec).state)
+    }
+
+    @Test fun a_restart_never_reopens_the_window_of_a_queued_repeat() = runTest {
+        val api = ScriptedRepeatApi()
+        val rec = queuedRepeat(kit(trainApi = api), api)
+        val k = kit(trainApi = api)
+        k.controller.restore()
+        k.controller.markShown(rec.utteranceId)
+        assertEquals(CardState.Filing, k.card(rec).state)
+        assertNull(k.controller.deadline(rec.utteranceId))
+        assertTrue(k.card(rec).canUndo)
+        assertTrue(k.controller.undo(rec.utteranceId))
+        assertTrue(k.train.pending().isEmpty())
+    }
+
+    @Test fun a_repeat_queued_just_before_the_process_died_is_not_offered_again() = runTest {
+        val api = ScriptedRepeatApi()
+        api.online = false
+        val first = kit(trainApi = api)
+        val rec = first.controller.onUtterance(said("did session A Friday, same as last time"))!!
+        // The outbox write landed and the record's did not.
+        first.train.appendRepeat(RepeatRequest(repeatId = Filer.repeatId(rec), localDate = "2026-12-11", sessionLetter = "A",
+            entry = "voice", utteranceId = rec.utteranceId))
+        val k = kit(trainApi = api)
+        k.controller.restore()
+        k.controller.markShown(rec.utteranceId)
+        assertNull(k.controller.deadline(rec.utteranceId))
+        assertEquals(CardState.Filing, k.card(rec).state)
+        assertTrue(k.controller.undo(rec.utteranceId))
+        assertTrue("the queued line is the one undone", k.train.pending().isEmpty())
+    }
+
+    @Test fun undo_of_a_repeat_in_flight_says_undoing_until_the_server_confirms() = runTest {
+        val api = ScriptedRepeatApi()
+        val k = kit(trainApi = api)
+        val rec = queuedRepeat(k, api)
+        api.online = true
+        val gate = CompletableDeferred<Unit>().also { api.gate = it }
+        backgroundScope.launch { k.train.sync() }
+        runCurrent()
+        assertEquals(1, api.commits.size)
+
+        assertTrue(k.controller.undo(rec.utteranceId))
+        runCurrent()
+        assertEquals(CardState.Undoing, k.card(rec).state)
+        assertFalse(k.card(rec).canReroute)
+        assertTrue(api.undos.isEmpty())
+        assertEquals("a restart says the same", CardState.Undoing, kit(trainApi = api).card(rec).state)
+
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf(api.commits.single().repeatId), api.undos.map { it.repeatId })
+        assertEquals(CardState.Undone, k.card(rec).state)
+        assertEquals("Undone. The logged session was taken back on the server.", RouteCard.undoneLine(k.card(rec).record))
+    }
+
+    @Test fun undo_of_a_landed_repeat_while_offline_waits_for_the_server() = runTest {
+        val api = ScriptedRepeatApi()
+        val k = kit(trainApi = api)
+        val rec = queuedRepeat(k, api)
+        api.online = true
+        k.train.sync(); k.controller.reconcile()
+        assertEquals(CardState.Landed, k.card(rec).state)
+        api.online = false
+        assertTrue(k.controller.undo(rec.utteranceId))
+        runCurrent()
+        assertEquals(CardState.Undoing, k.card(rec).state)
+        api.online = true
+        k.train.sync(); k.controller.reconcile()
+        assertEquals(CardState.Undone, k.card(rec).state)
+    }
+
+    @Test fun a_repeat_from_the_model_waits_for_his_tap_with_day_and_letter() = runTest {
+        val api = ScriptedRepeatApi()
+        val llm = RouteKit.FakeLlm(RouteKit.gemmaJson("health_session_repeat", 0.98, """{"session_letter":"A","local_date":"2026-12-11"}"""))
+        val k = kit(llm = llm, trainApi = api)
+        val rec = k.controller.onUtterance(said("the A workout on Friday went like the one before"))!!
+        assertEquals(RouterName.GEMMA, rec.route.router)
+        k.controller.markShown(rec.utteranceId)
+        advanceTimeBy(60_000); runCurrent()
+        assertEquals(CardState.NeedsTap, k.card(rec).state)
+        assertTrue("the model never files a session by itself", k.train.pending().isEmpty())
+        assertEquals("A", rec.final!!.payload["session_letter"]!!.jsonPrimitive.content)
+        assertEquals("2026-12-11", rec.final!!.payload["local_date"]!!.jsonPrimitive.content)
+        assertTrue(k.controller.confirm(rec.utteranceId))
+        assertEquals("2026-12-11", k.train.pendingRepeats().single().localDate)
+    }
+
+    @Test fun a_repeat_from_a_chip_waits_for_his_tap_and_never_takes_today_for_tomorrow() = runTest {
+        val api = ScriptedRepeatApi()
+        val k = kit(trainApi = api)
+        val ahead = k.controller.onUtterance(said("remind me to do session A tomorrow"))!!
+        assertTrue(k.controller.reroute(ahead.utteranceId, Destination.HEALTH_SESSION_REPEAT))
+        runCurrent()
+        assertEquals(CardState.Ask, k.card(ahead).state)
+        assertEquals(SessionRepeatGrammar.ASK_FUTURE_DATE, k.card(ahead).askLine)
+
+        val negated = k.controller.onUtterance(said("remind me that I didn't do session A yesterday"))!!
+        assertTrue(k.controller.reroute(negated.utteranceId, Destination.HEALTH_SESSION_REPEAT))
+        runCurrent()
+        assertEquals(SessionRepeatGrammar.ASK_NOT_DONE, k.card(negated).askLine)
+
+        val done = k.controller.onUtterance(said("remind me the A workout was on Friday"))!!
+        assertTrue(k.controller.reroute(done.utteranceId, Destination.HEALTH_SESSION_REPEAT))
+        advanceTimeBy(60_000); runCurrent()
+        assertTrue("a chip never files a session at once", k.train.pending().isEmpty())
+        val card = k.card(done)
+        assertEquals(CardState.NeedsTap, card.state)
+        assertEquals("A", card.record.final!!.payload["session_letter"]!!.jsonPrimitive.content)
+        assertEquals("2026-12-11", card.record.final!!.payload["local_date"]!!.jsonPrimitive.content)
+        assertTrue(k.controller.confirm(done.utteranceId))
+        assertEquals("A", k.train.pendingRepeats().single().sessionLetter)
+    }
+
+    @Test fun a_conflict_card_comes_back_after_a_restart_and_only_its_labelled_button_replaces() = runTest {
+        val api = ScriptedRepeatApi()
+        val message = "2026-12-11 already has a full Session B (16 sets)."
+        val conflict = """{"letter":"B","sets_logged":16,"full_session":true,"message":"$message"}"""
+        api.previewBody = api.previewBody.replace("\"conflict\":null", "\"conflict\":$conflict")
+        val first = kit(trainApi = api)
+        val rec = first.controller.onUtterance(said("did session A Friday, same as last time"))!!
+
+        val k = kit(trainApi = api)
+        k.controller.restore()
+        val card = k.card(rec)
+        assertEquals(CardState.NeedsTap, card.state)
+        assertEquals(message, card.note)
+        assertEquals("Replace and file", card.fileLabel)
+        assertFalse("no permission stored before his tap", "confirm_overwrite" in card.record.final!!.payload)
+
+        assertFalse("a tap that did not say replace files nothing", k.controller.confirm(rec.utteranceId))
+        assertTrue(k.train.pending().isEmpty())
+        assertTrue(k.controller.confirm(rec.utteranceId, replace = true))
+        assertTrue(k.train.pendingRepeats().single().confirmOverwrite)
+        assertTrue(k.train.repeatConflicts().isEmpty())
+    }
+
+    @Test fun a_conflict_found_on_sync_stores_no_permission_either() = runTest {
+        val api = ScriptedRepeatApi()
+        val k = kit(trainApi = api)
+        val rec = queuedRepeat(k, api)
+        api.online = true
+        api.postRepeatResult = { PostResult.Invalid(409, """{"error":"session_conflict","detail":"That day has Session B.",
+            "conflict":{"letter":"B","sets_logged":17,"full_session":true,"message":"That day has Session B."}}""") }
+        k.train.sync(); k.controller.reconcile()
+        val later = kit(trainApi = api)
+        later.controller.restore()
+        val card = later.card(rec)
+        assertEquals("Replace and file", card.fileLabel)
+        assertEquals("That day has Session B.", card.note)
+        assertFalse("confirm_overwrite" in card.record.final!!.payload)
+        assertFalse(later.controller.confirm(rec.utteranceId))
+        assertTrue(later.controller.undo(rec.utteranceId))
+        assertEquals("Undone. Nothing was logged.", RouteCard.undoneLine(later.card(rec).record))
     }
 }

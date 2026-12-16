@@ -3,6 +3,7 @@ package com.ouroboros.ring.route
 import com.ouroboros.ring.bigbrain.Destination
 import com.ouroboros.ring.bigbrain.ProjectEntry
 import com.ouroboros.ring.bigbrain.RouterName
+import com.ouroboros.ring.train.SessionRepeatGrammar
 import com.ouroboros.ring.train.SetGrammar
 import com.ouroboros.ring.train.SetParser
 import com.ouroboros.ring.train.SetRules
@@ -32,7 +33,9 @@ import java.time.LocalDate
  *    `start` and an optional note: floor_action on that card.
  * A rule that names no served project asks for it in one line.
  */
-class RulesRouter {
+class RulesRouter(
+    private val dueLetter: (LocalDate) -> String? = { null },
+) {
 
     fun route(input: RouteInput): RouteDecision? {
         val t = input.transcript.trim()
@@ -87,12 +90,31 @@ class RulesRouter {
     fun dictationProjectAsk(input: RouteInput): RouteDecision = projectAsk(ASK_WHICH_DICTATION)
 
     /**
-     * The set grammar on any screen (router `grammar`). Strict off the Train
-     * tab: a set needs at least two measures (`at 5` alone is no set), so a
-     * task with a time in it never reads as a set. Day phrases are specific
-     * enough to take as they are.
+     * The repeat and set grammar on any screen (router `grammar`). Strict off
+     * the Train tab: a set needs at least two measures (`at 5` alone is no set),
+     * so a task with a time in it never reads as a set. Whole-session repeat
+     * phrases and day phrases are specific enough to take on any screen.
      */
     fun grammar(input: RouteInput, ctx: SetGrammar.Context): RouteDecision? {
+        SessionRepeatGrammar.parse(input.transcript, input.today, ctx, dueLetter)?.let { m ->
+            return when (m) {
+                is SessionRepeatGrammar.Match.Repeat -> RouteDecision(
+                    router = RouterName.GRAMMAR,
+                    output = Router.output(
+                        Destination.HEALTH_SESSION_REPEAT,
+                        null,
+                        buildJsonObject {
+                            put("session_letter", m.sessionLetter)
+                            put("local_date", m.localDate.toString())
+                        },
+                        SessionRepeatGrammar.CONFIDENCE,
+                        null,
+                    ),
+                    complete = m.complete,
+                )
+                is SessionRepeatGrammar.Match.Ask -> ask(RouterName.GRAMMAR, m.line, 0.3)
+            }
+        }
         val read = SetRoute.read(input.transcript, ctx, strict = true) ?: return null
         return SetRoute.decision(RouterName.GRAMMAR, read, input.transcript, ctx)
     }
@@ -143,6 +165,24 @@ class RulesRouter {
                     put("item", item)
                     put("text", day?.text ?: transcript.trim())
                 } to (item != null)
+            }
+            Destination.HEALTH_SESSION_REPEAT -> {
+                val m = SessionRepeatGrammar.parse(transcript, input.today, ctx, dueLetter)
+                if (m is SessionRepeatGrammar.Match.Repeat) {
+                    buildJsonObject {
+                        put("session_letter", m.sessionLetter)
+                        put("local_date", m.localDate.toString())
+                    } to m.complete
+                } else {
+                    // Only the day and letter in his words: a day he did not say, or one ahead of him, is never
+                    // today, and a sentence that says it was not done names no session. The card asks instead.
+                    val said = SessionRepeatGrammar.spoken(transcript, input.today)
+                    val letter = said.letter ?: said.date?.let { dueLetter(it) }
+                    buildJsonObject {
+                        put("session_letter", letter)
+                        put("local_date", said.date?.toString())
+                    } to (letter != null && said.date != null)
+                }
             }
             Destination.FLOOR_ACTION -> {
                 // His ORIGINAL words re-read: the target he named, never the whole transcript and never a

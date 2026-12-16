@@ -2,6 +2,7 @@ package com.ouroboros.ring.route
 
 import com.ouroboros.ring.bigbrain.Destination
 import com.ouroboros.ring.bigbrain.RouterName
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -95,7 +96,7 @@ class RulesRouterTest {
     }
 
     @Test fun anything_else_is_not_a_rule() {
-        assertNull(rules.route(RouteKit.input("left knee a bit sore")))
+        assertNull(rules.route(RouteKit.input("the gym was loud")))
         assertNull(rules.route(RouteKit.input("tasks are piling up")))
     }
 
@@ -134,5 +135,108 @@ class RulesRouterTest {
         assertFalse(rules.payloadFor(Destination.PROJECT_DICTATION, input.transcript, "bigbrain", input, ctx, hasAudio = false).second)
         assertTrue(rules.payloadFor(Destination.PROJECT_DICTATION, input.transcript, "bigbrain", input, ctx, hasAudio = true).second)
         assertFalse(rules.payloadFor(Destination.HEALTH_SET, input.transcript, null, input, ctx, false).second)
+    }
+
+    @Test fun session_repeat_routes_on_global_mic_and_preserves_set_and_day_phrases() {
+        val ctx = RouteKit.ctx()
+        val withDue = RulesRouter(dueLetter = { "A" })
+
+        val fri = withDue.grammar(RouteKit.input("did session A Friday, same as last time"), ctx)!!
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, fri.destination)
+        assertEquals(RouterName.GRAMMAR, fri.router)
+        assertEquals("A", str(fri, "session_letter"))
+        assertEquals("2026-12-11", str(fri, "local_date"))
+        assertTrue(fri.complete)
+
+        val rep = withDue.grammar(RouteKit.input("repeat last A"), ctx)!!
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, rep.destination)
+        assertEquals("A", str(rep, "session_letter"))
+        assertEquals("2026-12-14", str(rep, "local_date"))
+        assertTrue(rep.complete)
+
+        val logged = withDue.grammar(RouteKit.input("logged session A same as last time"), ctx)!!
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, logged.destination)
+        assertEquals("A", str(logged, "session_letter"))
+        assertTrue(logged.complete)
+
+        // Without a letter: uses due session on that day and waits for tap (complete = false).
+        val implied = withDue.grammar(RouteKit.input("same as last time"), ctx)!!
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, implied.destination)
+        assertEquals("A", str(implied, "session_letter"))
+        assertFalse(implied.complete)
+
+        // Future dates refuse.
+        val future = withDue.grammar(RouteKit.input("did session A tomorrow, same as last time"), ctx)!!
+        assertEquals(Destination.UNCLEAR, future.destination)
+        assertFalse(future.complete)
+
+        // Near misses do not match repeat grammar, and older set + day phrases still route as before.
+        assertNull(withDue.grammar(RouteKit.input("session A was hard"), ctx))
+        val set = withDue.grammar(RouteKit.input("2 by 25 pounds dumbbell press, 8 reps, 2 left"), ctx)!!
+        assertEquals(Destination.HEALTH_SET, set.destination)
+        assertTrue(set.complete)
+        val day = withDue.grammar(RouteKit.input("walked after lunch"), ctx)!!
+        assertEquals(Destination.HEALTH_DAY, day.destination)
+        assertEquals("walk", str(day, "item"))
+        val skipped = withDue.grammar(RouteKit.input("skip session A"), ctx)!!
+        assertEquals(Destination.HEALTH_DAY, skipped.destination)
+        assertEquals("missed", str(skipped, "kind"))
+        assertEquals("strength", str(skipped, "item"))
+
+        val (reroutedPayload, reroutedComplete) = withDue.payloadFor(
+            Destination.HEALTH_SESSION_REPEAT,
+            "did session B yesterday",
+            null,
+            RouteKit.input("did session B yesterday"),
+            ctx,
+            hasAudio = false,
+        )
+        assertTrue(reroutedComplete)
+        assertEquals("B", (reroutedPayload["session_letter"] as JsonPrimitive).content)
+        assertEquals("2026-12-13", (reroutedPayload["local_date"] as JsonPrimitive).content)
+    }
+
+    @Test fun a_chip_never_turns_tomorrow_or_a_negated_sentence_into_a_session_of_today() {
+        val withDue = RulesRouter(dueLetter = { "A" })
+        val words = listOf(
+            "session A tomorrow", "session A this Friday", "session A next week", "session A a week from now",
+            "I did not do session A today", "didn't do session A yesterday", "I never did session A on Friday",
+            "session A was hard",
+        )
+        for (said in words) {
+            val (payload, complete) = withDue.payloadFor(Destination.HEALTH_SESSION_REPEAT, said, null, RouteKit.input(said),
+                RouteKit.ctx(), hasAudio = false)
+            assertEquals(said, JsonNull, payload["local_date"])
+            assertFalse(said, complete)
+        }
+    }
+
+    @Test fun a_model_repeat_needs_its_letter_and_day_in_his_words_and_never_files_by_itself() = runTest {
+        suspend fun model(said: String, letter: String, date: String): RouteDecision {
+            val json = RouteKit.gemmaJson("health_session_repeat", 0.97, """{"session_letter":"$letter","local_date":"$date"}""")
+            return GemmaRouter(RouteKit.FakeLlm(json)).route(RouteKit.input(said), RouteKit.config.projects, RouteKit.ctx())
+        }
+        val found = model("the A workout on Friday went like the one before", "A", "2026-12-11")
+        assertEquals(Destination.HEALTH_SESSION_REPEAT, found.destination)
+        assertEquals("A", str(found, "session_letter"))
+        assertEquals("2026-12-11", str(found, "local_date"))
+        assertFalse("only the grammar's own match may file by itself", found.complete)
+
+        // A letter or a day the model made up, a day ahead, and a session he did not do: the card asks.
+        val invented = listOf(
+            Triple("the A workout went like the one before", "A", "2026-12-14"),
+            Triple("the workout on Friday went like the one before", "A", "2026-12-11"),
+            Triple("the A workout on Friday went like the one before", "B", "2026-12-11"),
+            Triple("the A workout on Friday went like the one before", "A", "2026-12-12"),
+            Triple("the A workout is this Friday", "A", "2026-12-14"),
+            Triple("I did not do the A workout on Friday", "A", "2026-12-11"),
+            Triple("I never finished the A workout yesterday", "A", "2026-12-13"),
+        )
+        for ((said, letter, date) in invented) {
+            val d = model(said, letter, date)
+            assertEquals(said, Destination.UNCLEAR, d.destination)
+            assertFalse(said, d.complete)
+            assertNotNull(said, d.output.ask)
+        }
     }
 }

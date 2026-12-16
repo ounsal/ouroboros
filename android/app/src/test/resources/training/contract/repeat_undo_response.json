@@ -1,0 +1,15 @@
+{
+  "schema": "training_repeat_undo_response/1",
+  "repeat_id": "c7a1d4e2-3b5c-4f6a-8d9e-1a2b3c4d5e6f",
+  "local_date": "2026-12-16",
+  "voided": 4,
+  "already_undone": false,
+  "rederived_days": [],
+  "next_session": {
+    "date": "2026-12-16",
+    "kind": "A",
+    "program_version": 2,
+    "week_index": 2,
+    "deload": false
+  }
+}

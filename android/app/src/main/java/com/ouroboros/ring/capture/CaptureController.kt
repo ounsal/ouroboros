@@ -39,11 +39,19 @@ import com.ouroboros.ring.route.RouteInput
 import com.ouroboros.ring.route.Router
 import com.ouroboros.ring.route.RulesRouter
 import com.ouroboros.ring.route.SetRoute
+import com.ouroboros.ring.health.PostResult
+import com.ouroboros.ring.train.PendingRepeatConflict
+import com.ouroboros.ring.train.RepeatConflict
+import com.ouroboros.ring.train.RepeatUndo
+import com.ouroboros.ring.train.ServerAnswer
+import com.ouroboros.ring.train.SessionRepeatGrammar
 import com.ouroboros.ring.train.SetGrammar
 import com.ouroboros.ring.train.SetParser
 import com.ouroboros.ring.train.SetValues
 import com.ouroboros.ring.train.TrainRepo
 import com.ouroboros.ring.train.TrainSyncWorker
+import com.ouroboros.ring.train.TrainingErrorResponse
+import com.ouroboros.ring.train.decodeTrainingContract
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -229,6 +237,7 @@ class CaptureController(
     private val timers = ConcurrentHashMap<String, Job>()
     private val asks = ConcurrentHashMap<String, String>()
     private val late = ConcurrentHashMap.newKeySet<String>()
+    private val repeatNotes = ConcurrentHashMap<String, String>()
 
     // ------------------------------------------------------------ mic
 
@@ -420,6 +429,7 @@ class CaptureController(
         }
         var mode = routed.mode
         var target: String? = null
+        var plan: RepeatPlan? = null
         if (routed.decision.destination == Destination.FLOOR_ACTION && mode != RouteMode.ASK) {
             when (val r = filer.resolveFloor(routed.decision.output.payload)) {
                 // The resolver's one line (which card, the note, nothing offered) is the card's ask line.
@@ -427,17 +437,33 @@ class CaptureController(
                 is FloorResolution.Press -> target = r.target
             }
         }
+        if (routed.decision.destination == Destination.HEALTH_SESSION_REPEAT && mode != RouteMode.ASK) {
+            // It files by itself only when the deterministic grammar matched the words completely; a repeat
+            // the model proposed always waits for his tap (review round 1, finding 2).
+            val byGrammar = routed.decision.complete &&
+                (routed.decision.router == RouterName.GRAMMAR || routed.decision.router == RouterName.SCREEN)
+            val p = withContext(io) { planRepeat(heardRec.transcript.text, day, routed.decision.output.payload) }
+            plan = p
+            mode = if (p.ask != null) RouteMode.ASK else if (p.mustTap || !byGrammar) RouteMode.TAP else mode
+            p.ask?.let { asks[uid] = it }
+            p.note?.let { repeatNotes[uid] = it }
+        }
         val rec = withContext(io) {
             // Under the store's lock: the set index is reserved against every set routed and not yet filed (finding 8).
             store.update(uid) { cur ->
                 val next = RouteCard.routed(cur, routed, mode)
                 val fin = next.final
+                val extra = buildMap {
+                    if (target != null) put("target", JsonPrimitive(target))
+                    putAll(plan?.payload.orEmpty())
+                }
                 reserveSetIndex(
-                    if (target == null || fin == null) next
-                    else next.copy(final = fin.copy(payload = JsonObject(fin.payload + ("target" to JsonPrimitive(target))))),
+                    if (extra.isEmpty() || fin == null) next
+                    else next.copy(final = fin.copy(payload = JsonObject(fin.payload + extra))),
                 )
             }
         } ?: return null
+        plan?.conflict?.let { c -> withContext(io) { filer.holdConflict(rec, c) } }
         bump()
         if (rec.final?.destination == Destination.HEALTH_SET && mode != RouteMode.ASK) {
             // A set that waits for his tap (incomplete, or a complete one served as tap) waits on the
@@ -446,6 +472,51 @@ class CaptureController(
             else _events.tryEmit(CaptureEvent.SetRouted((rec.final?.payload?.get("exercise_id") as? JsonPrimitive)?.content))
         }
         return rec
+    }
+
+    /** What a whole-session route came to before it is saved or shown. */
+    private class RepeatPlan(
+        /** One line asking: the day or the letter is missing, ahead of him, or refused by the server. */
+        val ask: String? = null,
+        /** The day and letter to file. */
+        val payload: Map<String, JsonPrimitive> = emptyMap(),
+        /** Something he has to see first: the due letter, a conflict, an already complete day, no usable preview. */
+        val mustTap: Boolean = false,
+        val note: String? = null,
+        val conflict: RepeatConflict? = null,
+    )
+
+    /**
+     * Complete and preview the repeat in [payload] (the router's, or the one a
+     * chip built from [words]). A day he did not say is asked for, never today;
+     * a letter he did not say is the one due that day and waits for his tap.
+     */
+    private suspend fun planRepeat(words: String, day: LocalDate, payload: JsonObject): RepeatPlan {
+        val date = payload.str("local_date")?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            ?: return RepeatPlan(ask = SessionRepeatGrammar.spoken(words, day).ask ?: SessionRepeatGrammar.ASK_WHICH_DAY)
+        if (date.isAfter(day)) return RepeatPlan(ask = SessionRepeatGrammar.ASK_FUTURE_DATE)
+        val named = payload.str("session_letter")?.uppercase()?.takeIf { it == "A" || it == "B" }
+        val letter = named ?: filer.resolveDueLetter(date) ?: return RepeatPlan(ask = SessionRepeatGrammar.ASK_WHICH_SESSION)
+        val filled = mapOf("session_letter" to JsonPrimitive(letter), "local_date" to JsonPrimitive(date.toString()))
+        val due = if (named == null) "Due on $date: Session $letter." else null
+        val (preview, res) = filer.previewRepeat(date.toString(), letter)
+        if (preview != null) {
+            val plain = listOfNotNull(due, preview.plainSummaryLine(), preview.plainNeedsLoadLine()).joinToString(" ")
+            return RepeatPlan(
+                payload = filled,
+                mustTap = named == null || preview.conflict != null || preview.alreadyComplete,
+                note = plain.ifBlank { null },
+                conflict = preview.conflict,
+            )
+        }
+        // The server's date is behind the phone's: his day is not in the future, so this is no refusal.
+        if (res is PostResult.Invalid && ServerAnswer.refusal(res)?.code != ServerAnswer.FUTURE_DATE) {
+            val said = TrainingErrorResponse.serializer().decodeTrainingContract(res.detail)?.detail
+            // Any other 4xx is no answer about this session (a server without the route yet): he decides.
+            return if (said != null) RepeatPlan(ask = said.take(RulesRouter.ASK_MAX))
+            else RepeatPlan(payload = filled, mustTap = true, note = due)
+        }
+        return RepeatPlan(payload = filled, mustTap = named == null, note = due)
     }
 
     /** The router failed: an ask card with Re-route (the chips) and Drop, never the placeholder. */
@@ -522,8 +593,11 @@ class CaptureController(
      */
     suspend fun markShown(utteranceId: String) {
         val rec = withContext(io) {
-            store.update(utteranceId) { cur ->
-                if (RouteCard.state(cur, clock(), null) == CardState.Heard) null else RouteCard.shown(cur)
+            store.transaction {
+                store.record(utteranceId)?.let { adoptRepeat(it) }
+                store.update(utteranceId) { cur ->
+                    if (RouteCard.state(cur, clock(), null) == CardState.Heard) null else RouteCard.shown(cur)
+                }
             }
         } ?: return
         bump()
@@ -553,9 +627,22 @@ class CaptureController(
      * when it already left. On an Unconfirmed card the lost call leaves the
      * outbox (it can no longer block anything) and the record and card say
      * the first filing may have landed (finding 11). A set it held on the
-     * Train confirm card leaves that card (finding 9).
+     * Train confirm card leaves that card (finding 9). A whole-session log
+     * past its window is undone on the phone or on the server ([undoSession]).
      */
     suspend fun undo(utteranceId: String): Boolean {
+        val how = withContext(io) { store.transaction { undoSession(utteranceId) } }
+        if (how != null) {
+            timers.remove(utteranceId)?.cancel()
+            deadlines.remove(utteranceId)
+            bump()
+            if (how == RepeatUndo.UNDOING) scope.launch {
+                // Now when there is a network; the sync worker (enqueued by the filer) does the same otherwise.
+                withContext(io) { filer.syncTraining() }
+                reconcile()
+            }
+            return true
+        }
         var closed = false
         val ok = withContext(io) {
             store.transaction {
@@ -572,8 +659,11 @@ class CaptureController(
                 }
                 if (st != CardState.Auto && st != CardState.NeedsTap && st != CardState.Ask) return@transaction false
                 if (!filer.cancel(utteranceId)) return@transaction false
+                // A held conflict may be the server's answer to a log that was sent: it stored nothing.
+                val refused = utteranceId in filer.heldConflicts()
+                filer.clearRepeatConflictsForUtterance(utteranceId)
                 closed = filer.closeSetCard(utteranceId)
-                store.update(utteranceId) { RouteCard.undo(it, store.nowText()) }
+                store.update(utteranceId) { RouteCard.undo(it, store.nowText(), if (refused) RouteCard.NOT_LOGGED else null) }
                 true
             }
         }
@@ -585,6 +675,58 @@ class CaptureController(
         if (closed) { setCardClosed(utteranceId); _events.tryEmit(CaptureEvent.SetCardClosed(listOf(utteranceId))) }
         bump()
         return ok
+    }
+
+    /**
+     * The undo of a whole-session log that left its window (review round 1,
+     * finding 1). Not sent yet: its outbox line is gone and the record is
+     * undone. Maybe sent: the server undo is queued, and the record stays as
+     * it is until the server answers ([view] says Undoing from the outbox, so
+     * a restart says the same). Null when [utteranceId] is no such log. Call
+     * inside the store's lock.
+     */
+    private fun undoSession(utteranceId: String): RepeatUndo? {
+        val rec = adoptRepeat(store.record(utteranceId) ?: return null)
+        if (rec.final?.destination != Destination.HEALTH_SESSION_REPEAT || rec.filed.via != FiledVia.TRAINING) return null
+        if (rec.filed.state != FiledState.PENDING && rec.filed.state != FiledState.LANDED) return null
+        val how = filer.undoRepeat(rec.filed.ref ?: return null)
+        if (how != RepeatUndo.UNDOING) store.update(utteranceId) { RouteCard.undo(it, store.nowText(), undoWords(how)) }
+        return how
+    }
+
+    /** Name the queued repeat on a record that lost it (killed between the outbox write and the record of it). */
+    private fun adoptRepeat(rec: Utterance): Utterance {
+        val f = filer.queuedRepeat(rec) ?: return rec
+        return store.update(rec.utteranceId) { it.copy(filed = f) } ?: rec
+    }
+
+    /** Keep the voice card in step when he answers its conflict on the Train tab. */
+    suspend fun onRepeatConflictResolved(utteranceId: String?, replaced: Boolean, repeatId: String? = null) {
+        val uid = utteranceId ?: return
+        withContext(io) {
+            store.update(uid) { cur ->
+                val waits = cur.filed.state == FiledState.PENDING && (cur.filed.via == FiledVia.NONE || cur.filed.ref == repeatId)
+                if (cur.final?.destination != Destination.HEALTH_SESSION_REPEAT || !waits) null
+                else if (replaced && repeatId != null) {
+                    cur.copy(filed = Filed(FiledState.PENDING, FiledVia.TRAINING, repeatId, null, null, store.nowText()))
+                } else {
+                    RouteCard.undo(cur, store.nowText(), RouteCard.NOT_LOGGED)
+                }
+            }
+        }
+        bump()
+    }
+
+    /** Keep the voice card in step when he sends its refused log again on the Train tab: queued under [repeatId] now. */
+    suspend fun onRepeatSentAgain(utteranceId: String?, refusedId: String, repeatId: String) {
+        val uid = utteranceId ?: return
+        withContext(io) {
+            store.update(uid) { cur ->
+                if (cur.final?.destination != Destination.HEALTH_SESSION_REPEAT || cur.filed.ref != refusedId) null
+                else cur.copy(filed = Filed(FiledState.PENDING, FiledVia.TRAINING, repeatId, null, null, store.nowText()))
+            }
+        }
+        bump()
     }
 
     /**
@@ -627,7 +769,9 @@ class CaptureController(
      * He chose another destination (Re-route) or answered an ask ([kind]
      * answer). A filing op still queued is cancelled; the new destination
      * files at once (his tap). A correction after the first item left is
-     * recorded and files too: the card says the first item stays.
+     * recorded and files too: the card says the first item stays. A whole
+     * session is the exception: the chip names no day and no letter, so the
+     * card shows both (or asks) and waits for his tap (review round 1, finding 2).
      */
     suspend fun reroute(
         utteranceId: String,
@@ -635,11 +779,14 @@ class CaptureController(
         projectId: String? = null,
         kind: String = CorrectionKind.REROUTE,
     ): Boolean {
-        timers.remove(utteranceId)?.cancel()
+        val toRepeat = destination == Destination.HEALTH_SESSION_REPEAT
         var closed = false
+        var ask: String? = null
         val next = withContext(io) {
             store.transaction {
-                val rec = store.record(utteranceId) ?: return@transaction null
+                val rec = adoptRepeat(store.record(utteranceId) ?: return@transaction null)
+                // Its undo is on the way to the server: the card waits for that answer first.
+                if (rec.filed.ref != null && rec.filed.ref in filer.undoingRepeats()) return@transaction null
                 val st = RouteCard.state(rec, clock(), deadlines[utteranceId])
                 var mayHaveLanded = false
                 val left = when (st) {
@@ -655,6 +802,7 @@ class CaptureController(
                     else -> rec.filed.via == FiledVia.TRAINING || !filer.cancel(utteranceId)
                 }
                 if (rec.filed.via == FiledVia.NONE) closed = filer.closeSetCard(utteranceId)
+                filer.clearRepeatConflictsForUtterance(utteranceId)
                 if (mayHaveLanded) store.putCardNote(utteranceId, MAY_HAVE_LANDED)
                 val config = store.config()
                 val day = LocalDate.parse(rec.localDate)
@@ -667,19 +815,55 @@ class CaptureController(
                 val payload = correctedPayload(rec, destination, projectId, input, routedFloor)
                 val project = if (destination == Destination.PROJECT_NOTE || destination == Destination.PROJECT_DICTATION) projectId else null
                 if (left) late += utteranceId else late -= utteranceId
+                if (toRepeat && payload.str("local_date") == null) {
+                    ask = SessionRepeatGrammar.spoken(rec.transcript.text, day).ask ?: SessionRepeatGrammar.ASK_WHICH_DAY
+                }
                 store.update(utteranceId) { cur ->
                     RouteCard.corrected(cur, kind, destination, project, payload, store.nowText())
                         .let { if (mayHaveLanded) it.copy(filed = it.filed.copy(error = MAY_HAVE_LANDED)) else it }
+                        .let { if (ask != null) asking(it) else it }
                 }
             }
         } ?: return false
+        timers.remove(utteranceId)?.cancel()
         deadlines.remove(utteranceId)
         asks.remove(utteranceId)
+        repeatNotes.remove(utteranceId)
+        ask?.let { asks[utteranceId] = it }
         if (closed) { setCardClosed(utteranceId); _events.tryEmit(CaptureEvent.SetCardClosed(listOf(utteranceId))) }
         bump()
-        fileTapped(next)
+        if (!toRepeat) fileTapped(next) else if (ask == null) previewHeld(next)
         return true
     }
+
+    /** The preview of a repeat a chip chose: the day, the letter and any conflict on the card that waits for his tap. */
+    private suspend fun previewHeld(rec: Utterance) {
+        val uid = rec.utteranceId
+        val payload = rec.final?.payload ?: return
+        withContext(io) {
+            val plan = planRepeat(rec.transcript.text, LocalDate.parse(rec.localDate), payload)
+            store.transaction {
+                // He may have filed, dropped or re-routed it while the preview was out.
+                val cur = store.record(uid) ?: return@transaction
+                if (cur.correction != rec.correction || cur.filed.via != FiledVia.NONE || cur.filed.state != FiledState.PENDING) {
+                    return@transaction
+                }
+                if (plan.ask != null) {
+                    asks[uid] = plan.ask
+                    store.update(uid) { asking(it) }
+                    return@transaction
+                }
+                plan.note?.let { repeatNotes[uid] = it }
+                val shown = JsonObject(payload + plan.payload)
+                if (shown != payload) store.update(uid) { c -> c.copy(final = c.final?.copy(payload = shown)) }
+                plan.conflict?.let { c -> filer.holdConflict(store.record(uid) ?: return@let, c) }
+            }
+        }
+        bump()
+    }
+
+    /** [rec] back to an ask card: nothing is filed from it as it stands. */
+    private fun asking(rec: Utterance): Utterance = rec.copy(final = null, route = rec.route.copy(mode = RouteMode.ASK))
 
     /**
      * The payload a correction to [destination] files.
@@ -712,15 +896,22 @@ class CaptureController(
     suspend fun answer(utteranceId: String, destination: String, projectId: String? = null): Boolean =
         reroute(utteranceId, destination, projectId, CorrectionKind.ANSWER)
 
-    /** His tap on a NeedsTap card: file what the router proposed, as it stands. */
-    suspend fun confirm(utteranceId: String): Boolean {
-        val rec = withContext(io) { store.record(utteranceId) } ?: return false
+    /**
+     * His tap on a NeedsTap card: file what the router proposed, as it stands.
+     * [replace]: the button he tapped said it replaces the session its day
+     * holds. A card whose day holds another session files on that button only;
+     * the permission is never stored before the tap (review round 1, finding 3).
+     */
+    suspend fun confirm(utteranceId: String, replace: Boolean = false): Boolean {
+        val rec = withContext(io) { store.transaction { store.record(utteranceId)?.let { adoptRepeat(it) } } } ?: return false
         if (RouteCard.state(rec, clock(), deadlines[utteranceId]) != CardState.NeedsTap) return false
-        fileTapped(rec)
+        val conflict = withContext(io) { utteranceId in filer.heldConflicts() }
+        if (conflict && !replace) { bump(); return false }
+        fileTapped(rec, replaceSession = conflict)
         return true
     }
 
-    private suspend fun fileTapped(rec: Utterance) {
+    private suspend fun fileTapped(rec: Utterance, replaceSession: Boolean = false) {
         val f = rec.final ?: return
         if (f.destination == Destination.HEALTH_SET) {
             val v = SetRoute.values(f.payload, grammarContext())
@@ -729,7 +920,7 @@ class CaptureController(
                 return
             }
         }
-        fileNow(rec.utteranceId, notBefore = null)
+        fileNow(rec.utteranceId, notBefore = null, replaceSession = replaceSession)
     }
 
     /** His Retry on an unconfirmed door call (D7): the op is queued again and the record says pending. */
@@ -851,18 +1042,18 @@ class CaptureController(
     }
 
     /** File [utteranceId]'s final destination now; [notBefore] for door and dictation ops. */
-    private suspend fun fileNow(utteranceId: String, notBefore: Instant?) {
+    private suspend fun fileNow(utteranceId: String, notBefore: Instant?, replaceSession: Boolean = false) {
         var openCard: String? = null
         withContext(io) {
             store.transaction {
                 val rec = store.record(utteranceId) ?: return@transaction
                 if (rec.filed.state != FiledState.PENDING || rec.filed.via != FiledVia.NONE || rec.final == null) return@transaction
-                when (val o = filer.file(rec, notBefore)) {
+                when (val o = filer.file(rec, notBefore, replaceSession)) {
                     is FileOutcome.Done -> store.update(utteranceId, o.ops) { it.copy(filed = o.filed) }
                     is FileOutcome.SetCard -> openCard = utteranceId
                     is FileOutcome.Ask -> {
                         asks[utteranceId] = o.line
-                        store.update(utteranceId) { it.copy(final = null, route = it.route.copy(mode = RouteMode.ASK)) }
+                        store.update(utteranceId) { asking(it) }
                     }
                     is FileOutcome.Failed -> store.update(utteranceId) {
                         it.copy(filed = Filed(FiledState.FAILED, FiledVia.NONE, null, null, o.error, store.nowText()))
@@ -913,7 +1104,8 @@ class CaptureController(
                 if (waitsOnSetCard(rec) && filer.setCard(rec.utteranceId) == null) filer.openSetCard(rec, setValuesOf(rec))
             }
         }
-        val recs = withContext(io) { store.records() }
+        // A whole-session log already queued is past its window: no 10 seconds open for it again.
+        val recs = withContext(io) { store.transaction { store.records().map { adoptRepeat(it) } } }
         val ops = withContext(io) { store.ops() }
         for (rec in recs) {
             if (!RouteCard.isAutoRoute(rec) || rec.filed.state != FiledState.PENDING) continue
@@ -930,22 +1122,78 @@ class CaptureController(
         bump()
     }
 
-    /** Training rows that left TrainRepo's outbox are landed; refused ones failed. */
+    /**
+     * Training rows that left TrainRepo's outbox are landed; refused ones
+     * failed; a 409 conflict returns to a visible tap card (with no permission
+     * to replace on the record: the held conflict makes the card ask for it);
+     * an undone whole-session log is undone once its undo is settled.
+     */
     suspend fun reconcile() {
         var changed = false
         withContext(io) {
-            for (rec in store.records()) {
-                val f = filer.reconcile(rec, store.nowText()) ?: continue
-                store.update(rec.utteranceId) { RouteCard.filed(it, f) }
-                changed = true
+            for (seen in store.records()) {
+                val repeat = seen.final?.destination == Destination.HEALTH_SESSION_REPEAT
+                if (!repeat && seen.filed.via != FiledVia.TRAINING) continue
+                val hit = store.transaction {
+                    val rec = store.record(seen.utteranceId) ?: return@transaction false
+                    (if (repeat) settleRepeat(rec) else null) ?: filer.reconcile(rec, store.nowText())?.let { f ->
+                        store.update(rec.utteranceId) { RouteCard.filed(it, f) }
+                    } != null
+                }
+                if (hit) changed = true
             }
         }
+        // The undo of a whole-session log shows from the outbox, not from the record: look when that moved.
+        val undoing = withContext(io) { filer.undoingRepeats() }
+        if (undoing != lastUndoing) { lastUndoing = undoing; changed = true }
+        val blocked = withContext(io) { filer.blockedRepeats() }
+        if (blocked != lastBlocked) { lastBlocked = blocked; changed = true }
         if (changed) bump()
     }
 
+    @Volatile private var lastUndoing: Set<String> = emptySet()
+    @Volatile private var lastBlocked: Map<String, String> = emptyMap()
+
+    /** The whole-session half of [reconcile], inside the store's lock: true when the record changed, null when not. */
+    private fun settleRepeat(rec: Utterance): Boolean? {
+        val uid = rec.utteranceId
+        if (filer.queuedRepeat(rec) != null) { adoptRepeat(rec); return true }
+        val ref = rec.filed.ref?.takeIf { rec.filed.via == FiledVia.TRAINING } ?: return null
+        // Sent again after a refusal, and the process died before the record said so.
+        if (filer.sentAgain(rec)) {
+            store.update(uid) { it.copy(filed = Filed(FiledState.PENDING, FiledVia.TRAINING, ref, null, null, store.nowText())) }
+            return true
+        }
+        filer.settledUndos()[ref]?.let { how ->
+            store.update(uid) { RouteCard.undo(it, store.nowText(), undoWords(how)) }
+            return true
+        }
+        filer.repeatConflict(rec) ?: return null
+        store.update(uid) { it.copy(route = it.route.copy(mode = RouteMode.TAP), filed = Filed.PENDING_NONE) }
+        return true
+    }
+
+    /** Plain preview line for a whole-session repeat card (source sets and any needs_load warning). */
+    fun previewLine(utteranceId: String): String? = repeatNotes[utteranceId]
+
     // ------------------------------------------------------------ cards
 
-    fun card(utteranceId: String): CardView? = store.record(utteranceId)?.let { view(it, store.config().undoWindowS) }
+    /** Reads files: call it (and [cards]) off the main thread. */
+    fun card(utteranceId: String): CardView? = store.record(utteranceId)?.let {
+        view(it, store.config().undoWindowS, store.dictations()[utteranceId], store.cardNotes()[utteranceId], RepeatFacts.of(filer))
+    }
+
+    /** What the training files say about whole-session logs, read once per pass over the cards. */
+    private class RepeatFacts(
+        val conflicts: Map<String, PendingRepeatConflict>,
+        val undoing: Set<String>,
+        val refusedUndos: Map<String, String>,
+        val blocked: Map<String, String>,
+    ) {
+        companion object {
+            fun of(filer: Filer) = RepeatFacts(filer.heldConflicts(), filer.undoingRepeats(), filer.refusedUndos(), filer.blockedRepeats())
+        }
+    }
 
     /**
      * The newest cards, newest first. Ordered by the store's sequence (the
@@ -957,24 +1205,38 @@ class CaptureController(
         val windowS = store.config().undoWindowS
         val dict = store.dictations()
         val notes = store.cardNotes()
+        val repeats = RepeatFacts.of(filer)
         return store.records()
             .asReversed()
             .take(limit)
-            .map { view(it, windowS, dict[it.utteranceId], notes[it.utteranceId]) }
+            .map { view(it, windowS, dict[it.utteranceId], notes[it.utteranceId], repeats) }
     }
 
     private fun view(
         rec: Utterance,
         windowS: Int,
-        d: com.ouroboros.ring.bigbrain.DictationStatus? = store.dictations()[rec.utteranceId],
-        note: String? = store.cardNotes()[rec.utteranceId],
+        d: com.ouroboros.ring.bigbrain.DictationStatus?,
+        savedNote: String?,
+        repeats: RepeatFacts,
     ): CardView {
+        val ref = rec.filed.ref?.takeIf { rec.filed.via == FiledVia.TRAINING }
+        val undoing = ref != null && ref in repeats.undoing
+        val conflict = repeats.conflicts[rec.utteranceId]?.takeIf {
+            rec.final?.destination == Destination.HEALTH_SESSION_REPEAT && rec.filed.via == FiledVia.NONE && rec.filed.state == FiledState.PENDING
+        }
+        val undoRefused = if (undoing) null else ref?.let { repeats.refusedUndos[it] }
+        val note = conflict?.plainMessage
+            ?: undoRefused?.let { "The undo was refused, so this session is still logged: $it" }
+            ?: ref?.let { repeats.blocked[it] }?.let { "Not going through. $it" }
+            ?: savedNote
         val v = RouteCard.view(
             rec, clock(), deadlines[rec.utteranceId], windowS,
             firstItemStays = rec.utteranceId in late && note != MAY_HAVE_LANDED,
             note = note,
             dictationState = d?.state,
             requestIds = if (d?.requestsState == com.ouroboros.ring.bigbrain.RequestsState.DONE) d.requestIds else emptyList(),
+            undoing = undoing,
+            replaces = conflict != null,
         )
         val ask = asks[rec.utteranceId]
         return if (ask != null && v.state == CardState.Ask) v.copy(askLine = ask) else v
@@ -987,7 +1249,14 @@ class CaptureController(
 
     companion object {
         /** On the record and the card when a lost call was undone or re-routed (finding 11). */
-        const val MAY_HAVE_LANDED = "first filing may have landed"
+        const val MAY_HAVE_LANDED = RouteCard.MAY_HAVE_LANDED
+
+        /** What the record of an undone whole-session log says of how it ended (RouteCard.undoneLine). */
+        private fun undoWords(how: RepeatUndo): String? = when (how) {
+            RepeatUndo.TAKEN_BACK -> RouteCard.TAKEN_BACK
+            RepeatUndo.NOT_LOGGED -> RouteCard.NOT_LOGGED
+            RepeatUndo.NOT_SENT, RepeatUndo.UNDOING -> null
+        }
 
         private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull
 
@@ -1002,7 +1271,8 @@ class CaptureController(
         private fun JsonObject.int(k: String): Int? = (this[k] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.toInt()
 
         private fun isHealth(d: String?) =
-            d == Destination.HEALTH_SET || d == Destination.HEALTH_DAY || d == Destination.HEALTH_NOTE
+            d == Destination.HEALTH_SET || d == Destination.HEALTH_DAY ||
+                d == Destination.HEALTH_NOTE || d == Destination.HEALTH_SESSION_REPEAT
 
         @Volatile private var instance: CaptureController? = null
 
@@ -1018,7 +1288,7 @@ class CaptureController(
             val train = TrainSyncWorker.repo(app)
             val ctx = { trainContext(train, LocalDate.now()) }
             val screens = ScreenVoices()
-            val rules = RulesRouter()
+            val rules = RulesRouter(dueLetter = { d -> train.dueLetterFor(d) })
             val router = Router(
                 screens = screens,
                 rules = rules,

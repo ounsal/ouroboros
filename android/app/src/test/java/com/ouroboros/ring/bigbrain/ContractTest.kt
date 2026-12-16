@@ -78,9 +78,22 @@ class ContractTest {
     @Test
     fun routeOutputExamplesRoundTrip() {
         val list = roundTrip("route_output_examples.json", ListSerializer(RouteOutput.serializer()))
-        assertEquals(6, list.size)
-        assertEquals(listOf("health_set", "task", "project_dictation", "project_note", "floor_action", "unclear"), list.map { it.destination })
+        assertEquals(7, list.size)
+        assertEquals(
+            listOf(
+                "health_set",
+                "health_session_repeat",
+                "task",
+                "project_dictation",
+                "project_note",
+                "floor_action",
+                "unclear",
+            ),
+            list.map { it.destination },
+        )
         list.forEach { assertTrue(it.destination in Destination.ALL); assertEquals(SCHEMA_ROUTE, it.schema) }
+        assertEquals("A", list[1].payload["session_letter"]!!.jsonPrimitive.content)
+        assertEquals("2026-12-11", list[1].payload["local_date"]!!.jsonPrimitive.content)
         assertEquals("Is that a note for a project, or a task?", list.last().ask)
     }
 
@@ -114,6 +127,7 @@ class ContractTest {
         assertEquals(0.8, cfg.thresholds.auto, 0.0)
         assertEquals(1_048_576L, cfg.chunkBytes)
         assertEquals(RouteMode.TAP, cfg.modeOf(Destination.HEALTH_NOTE))
+        assertEquals(RouteMode.AUTO, cfg.modeOf(Destination.HEALTH_SESSION_REPEAT))
         assertEquals(RouteMode.AUTO, cfg.modeOf(Destination.TASK))
         assertEquals(listOf("big brain", "the brain"), cfg.projects.first().aliases)
 

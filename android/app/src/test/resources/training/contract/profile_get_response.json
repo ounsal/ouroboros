@@ -1,0 +1,65 @@
+{
+  "schema": "training_profile_view/1",
+  "person": "member",
+  "profile_version": 1,
+  "program_version": 2,
+  "next_effective_from": "2026-12-16",
+  "next_effective_label": "today",
+  "profile": {
+    "schema": "training_profile/1",
+    "person": "member",
+    "version": 1,
+    "prior_version": null,
+    "base_version": 1,
+    "created": "2026-12-13",
+    "effective_from": "2026-12-13",
+    "caution": "Move slowly, stay inside comfortable range, and stop at any sharp feeling.",
+    "schedule": {
+      "start_date": "2026-12-04",
+      "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+      "pattern": ["A", "B"],
+      "every_n_days": 2
+    },
+    "equipment": ["barbell", "trap_bar", "dumbbell", "kettlebell", "machine", "cable", "bodyweight"],
+    "substitutions": [
+      {
+        "from_id": "chest_supported_row",
+        "to_id": "kettlebell_swing",
+        "reason": "gym equipment",
+        "guide_override": "Replaces the chest-supported row."
+      }
+    ],
+    "drop_exercises": ["pallof_press", "db_curl"],
+    "injuries": [],
+    "pt_warmup": {
+      "enabled": false,
+      "mode": "replace",
+      "item_ids": ["example_warmup_item"]
+    },
+    "daily": {
+      "steps_target": 8000,
+      "post_meal_walks": {
+        "enabled": true,
+        "walks_target": 3,
+        "walk_min_minutes": 10
+      }
+    }
+  },
+  "active_exercises": {
+    "A": [
+      {"id": "trap_bar_deadlift", "name": "Trap-bar deadlift", "equipment": "trap_bar", "base_id": "trap_bar_deadlift"},
+      {"id": "kettlebell_swing", "name": "Kettlebell swing", "equipment": "kettlebell", "base_id": "chest_supported_row"}
+    ],
+    "B": [
+      {"id": "romanian_deadlift", "name": "Romanian deadlift", "equipment": "barbell", "base_id": "romanian_deadlift"}
+    ]
+  },
+  "catalog": [
+    {"id": "trap_bar_deadlift", "name": "Trap-bar deadlift", "equipment": "trap_bar", "slot_tags": ["hinge"]},
+    {"id": "chest_supported_row", "name": "Chest-supported row", "equipment": "machine", "slot_tags": ["pull_horizontal"]},
+    {"id": "kettlebell_swing", "name": "Kettlebell swing", "equipment": "kettlebell", "slot_tags": ["hinge", "pull_horizontal"]},
+    {"id": "db_row", "name": "One-arm dumbbell row", "equipment": "dumbbell", "slot_tags": ["pull_horizontal"]},
+    {"id": "goblet_squat", "name": "Goblet squat", "equipment": "dumbbell", "slot_tags": ["squat", "lunge"]}
+  ],
+  "equipment_options": ["barbell", "trap_bar", "dumbbell", "kettlebell", "machine", "cable", "bodyweight"]
+}

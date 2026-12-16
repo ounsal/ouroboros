@@ -31,6 +31,18 @@ class BackupRulesTest {
     private fun assertCaptureExcluded(where: String, paths: Set<String>) {
         assertTrue("$where must exclude the capture folder: $paths", CaptureStore.DIR in paths)
         assertTrue("$where must exclude the Floor cache: $paths", "${CaptureStore.DIR}/floor.json" in paths)
+        val train = trainFiles()
+        assertTrue("the training sources name their files: $train", train.size >= 12)
+        assertTrue("$where must exclude every training file: ${train - paths}", paths.containsAll(train))
+    }
+
+    /** Every training file the sources name: a new file without a backup rule fails here. */
+    private fun trainFiles(): Set<String> {
+        val dir = listOf("src/main/java/com/ouroboros/ring/train", "app/src/main/java/com/ouroboros/ring/train")
+            .map { File(it) }.first { it.isDirectory }
+        val name = Regex("\"(train_[a-z_]+\\.jsonl?)\"")
+        return dir.listFiles { f -> f.extension == "kt" }!!
+            .flatMap { f -> name.findAll(f.readText()).map { it.groupValues[1] }.toList() }.toSet()
     }
 
     @Test fun full_backup_content_excludes_the_capture_folder_and_the_floor_cache() {

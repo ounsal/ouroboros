@@ -1,0 +1,7 @@
+{
+  "schema": "training_intake_turn_request/1",
+  "session_id": "9f8e7d6c-5b4a-4321-8765-0123456789ab",
+  "utterance": "Turn off post-meal walks and switch to Monday, Wednesday, Friday.",
+  "mode": "voice",
+  "intent_hint": "edit"
+}

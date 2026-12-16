@@ -1,0 +1,15 @@
+{
+  "schema": "training_intake_reply/1",
+  "session_id": "9f8e7d6c-5b4a-4321-8765-0123456789ab",
+  "turn_id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e",
+  "state": "needs_clarification",
+  "model_available": true,
+  "retryable": false,
+  "assistant_message": "By 'deadlift', did you mean Trap-bar deadlift or Romanian deadlift?",
+  "question": "Which exercise did you mean?",
+  "suggestions": [
+    {"label": "Trap-bar deadlift", "reply_text": "Trap-bar deadlift"},
+    {"label": "Romanian deadlift", "reply_text": "Romanian deadlift"}
+  ],
+  "proposal": null
+}

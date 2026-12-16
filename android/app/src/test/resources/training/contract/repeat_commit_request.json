@@ -1,0 +1,9 @@
+{
+  "schema": "training_repeat_request/1",
+  "repeat_id": "c7a1d4e2-3b5c-4f6a-8d9e-1a2b3c4d5e6f",
+  "local_date": "2026-12-16",
+  "session_letter": "A",
+  "entry": "voice",
+  "confirm_overwrite": false,
+  "utterance_id": "6f1c0c3e-5b1a-4c7e-9a43-0d2f8f3b7a10"
+}

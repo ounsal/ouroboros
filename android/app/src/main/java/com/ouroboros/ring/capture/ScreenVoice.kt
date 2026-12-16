@@ -8,6 +8,7 @@ import com.ouroboros.ring.route.RouteInput
 import com.ouroboros.ring.route.Router
 import com.ouroboros.ring.route.RulesRouter
 import com.ouroboros.ring.route.SetRoute
+import com.ouroboros.ring.train.SessionRepeatGrammar
 import com.ouroboros.ring.train.SetGrammar
 import com.ouroboros.ring.train.SetValues
 import com.ouroboros.ring.train.TrainEventRow
@@ -15,6 +16,7 @@ import com.ouroboros.ring.train.TrainToday
 import com.ouroboros.ring.train.VoiceCommand
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -59,24 +61,22 @@ data class TrainVoiceState(
     val pendingEvents: List<TrainEventRow>,
     val suggested: (String) -> SetValues?,
     val grammar: SetGrammar.Context,
+    val dueLetter: (LocalDate) -> String? = { d ->
+        val t = today
+        when {
+            t == null -> null
+            t.date == d.toString() && (t.kind == "A" || t.kind == "B") -> t.kind
+            t.nextSession?.kind == "A" || t.nextSession?.kind == "B" -> t.nextSession.kind
+            t.kind == "A" || t.kind == "B" -> t.kind
+            else -> null
+        }
+    },
 )
 
 /**
- * The Train screen handler (plan bigbrain-app, D10): the tab's one-word
- * commands first, then SetGrammar against today's plan and the open card.
- *
- *  - `done`, `record`, `okay` and the rest of VoiceCommand: with an exercise
- *    open, its suggested next set; on the list, the first open day item
- *    (warm-up on a session day, then the stretch); with nothing open, one
- *    line asking.
- *  - `stretch` and `warm up`: that item done.
- *  - a set or a day phrase the grammar reads: health_set or health_day.
- *  - anything else: null, so the router tries the rules and the model. It
- *    never becomes a note behind his back.
- *
- * A complete set files with the 10-second undo through the same TrainRepo
- * write a confirm tap makes; an incomplete one opens the confirm card (the
- * controller and Filer do both). Plain Kotlin.
+ * The Train screen handler (plan bigbrain-app, D10; v4 whole-session repeat):
+ * the tab's one-word commands first, then whole-session repeat phrases, then
+ * SetGrammar against today's plan and the open card.
  */
 class TrainScreenVoice(private val state: () -> TrainVoiceState) : ScreenVoice {
 
@@ -84,6 +84,25 @@ class TrainScreenVoice(private val state: () -> TrainVoiceState) : ScreenVoice {
         val s = state()
         val text = input.transcript.trim()
         VoiceCommand.of(text)?.let { return command(it, text, s) }
+        SessionRepeatGrammar.parse(text, input.today, s.grammar, s.dueLetter)?.let { m ->
+            return when (m) {
+                is SessionRepeatGrammar.Match.Repeat -> RouteDecision(
+                    router = RouterName.SCREEN,
+                    output = Router.output(
+                        Destination.HEALTH_SESSION_REPEAT,
+                        null,
+                        buildJsonObject {
+                            put("session_letter", m.sessionLetter)
+                            put("local_date", m.localDate.toString())
+                        },
+                        SessionRepeatGrammar.CONFIDENCE,
+                        null,
+                    ),
+                    complete = m.complete,
+                )
+                is SessionRepeatGrammar.Match.Ask -> RulesRouter.ask(RouterName.SCREEN, m.line, 0.3)
+            }
+        }
         val read = SetRoute.read(text, s.grammar, strict = false) ?: return null
         return SetRoute.decision(RouterName.SCREEN, read, text, s.grammar)
     }

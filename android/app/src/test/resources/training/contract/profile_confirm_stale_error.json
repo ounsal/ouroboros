@@ -1,0 +1,5 @@
+{
+  "error": "stale_base",
+  "detail": "Profile changed since this preview (now version 2); preview again.",
+  "current_profile_version": 2
+}

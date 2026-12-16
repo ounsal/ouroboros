@@ -34,7 +34,9 @@ enum class CardState {
     Unconfirmed,
     /** Refused for good, with the words. */
     Failed,
-    /** Cancelled before it left. */
+    /** He undid a whole-session log that may have reached the server: its undo is queued and not confirmed yet. */
+    Undoing,
+    /** Cancelled before it left, or (a whole-session log) taken back on the server. */
     Undone,
 }
 
@@ -55,16 +57,23 @@ data class CardView(
     val requestIds: List<String> = emptyList(),
     /** One line the card keeps showing (first filing may have landed, audio upload failed). */
     val note: String? = null,
+    /** A whole-session log whose day already holds another session: filing it replaces that one. */
+    val replaces: Boolean = false,
 ) {
     val utteranceId: String get() = record.utteranceId
+    /** A whole-session log that left the undo window: Undo still takes it back, on the phone or on the server. */
+    val canUndoSession: Boolean get() = (state == CardState.Filing || state == CardState.Landed) &&
+        destination == Destination.HEALTH_SESSION_REPEAT && record.filed.via == FiledVia.TRAINING && record.filed.ref != null
     /** Undo on an Unconfirmed card drops the lost call; the card says it may have landed. */
     val canUndo: Boolean get() = state == CardState.Auto || state == CardState.NeedsTap || state == CardState.Ask ||
-        state == CardState.Unconfirmed
+        state == CardState.Unconfirmed || canUndoSession
+    /** The file button of a NeedsTap card. Replacing another session is permitted only by the button that says so. */
+    val fileLabel: String get() = if (replaces) RouteCard.REPLACE_AND_FILE else RouteCard.FILE_IT
     /** A short clip with no words that may hold speech: Send to GPU or Drop. */
     val noWords: Boolean get() = state == CardState.Ask && record.route.output?.ask == RulesRouter.ASK_NO_WORDS
     /** The router failed (or the process died while routing): Re-route chips and Drop, never the placeholder. */
     val unrouted: Boolean get() = state == CardState.Ask && record.route.output?.ask == RouteCard.ASK_UNROUTED
-    val canReroute: Boolean get() = state != CardState.Heard && state != CardState.Filing
+    val canReroute: Boolean get() = state != CardState.Heard && state != CardState.Filing && state != CardState.Undoing
     val canConfirm: Boolean get() = state == CardState.NeedsTap
     val canRetry: Boolean get() = state == CardState.Unconfirmed
 }
@@ -77,15 +86,20 @@ data class CardView(
  */
 object RouteCard {
 
-    fun state(rec: Utterance, now: Instant, deadline: Instant?): CardState {
+    /** [undoing]: the server undo of the whole-session log this record names is queued (TrainRepo's outbox). */
+    fun state(rec: Utterance, now: Instant, deadline: Instant?, undoing: Boolean = false): CardState {
         val f = rec.filed
         return when {
             f.state == FiledState.UNDONE -> CardState.Undone
+            undoing -> CardState.Undoing
             f.state == FiledState.FAILED -> CardState.Failed
             f.state == FiledState.UNCONFIRMED -> CardState.Unconfirmed
             f.state == FiledState.LANDED || f.state == FiledState.SENT || f.state == FiledState.WAITING -> CardState.Landed
             rec.route.router == RouterName.NONE && rec.route.output == null -> CardState.Heard
             rec.final == null -> CardState.Ask
+            // A training row is written when its window ends, so one that is queued is past its window, also
+            // after a restart that lost the deadline: the 10 seconds never open again.
+            f.via == FiledVia.TRAINING -> CardState.Filing
             isAutoRoute(rec) && (deadline == null || now.isBefore(deadline)) -> CardState.Auto
             f.via != FiledVia.NONE || isAutoRoute(rec) -> CardState.Filing
             else -> CardState.NeedsTap
@@ -111,8 +125,10 @@ object RouteCard {
         dictationState: String? = null,
         requestIds: List<String> = emptyList(),
         note: String? = null,
+        undoing: Boolean = false,
+        replaces: Boolean = false,
     ): CardView {
-        val st = state(rec, now, deadline)
+        val st = state(rec, now, deadline, undoing)
         val dest = rec.final?.destination ?: rec.route.output?.destination
         return CardView(
             record = rec,
@@ -126,7 +142,16 @@ object RouteCard {
             dictationState = dictationState,
             requestIds = requestIds,
             note = note,
+            replaces = replaces && st == CardState.NeedsTap,
         )
+    }
+
+    /** What an Undone card says: exactly what happened to the item, from the record's own words. */
+    fun undoneLine(rec: Utterance, note: String? = null): String = when {
+        note == MAY_HAVE_LANDED || rec.filed.error == MAY_HAVE_LANDED -> "Undone. The first filing may have landed."
+        rec.filed.error == TAKEN_BACK -> "Undone. The logged session was taken back on the server."
+        rec.filed.error == NOT_LOGGED -> "Undone. Nothing was logged."
+        else -> "Undone. Nothing was sent."
     }
 
     /** The one line of an Ask card: the router's ask, else a plain question. */
@@ -154,10 +179,10 @@ object RouteCard {
 
     fun shown(rec: Utterance): Utterance? = if (rec.shown) null else rec.copy(shown = true)
 
-    /** Undo: nothing leaves the phone; the record says undo and undone. */
-    fun undo(rec: Utterance, at: String): Utterance = rec.copy(
+    /** Undo: the record says undo and undone; [why] when something had left the phone before (see [undoneLine]). */
+    fun undo(rec: Utterance, at: String, why: String? = null): Utterance = rec.copy(
         correction = Correction(CorrectionKind.UNDO, at, from(rec)),
-        filed = Filed(FiledState.UNDONE, FiledVia.NONE, null, null, null, at),
+        filed = Filed(FiledState.UNDONE, FiledVia.NONE, null, null, why, at),
     )
 
     /** He chose another destination (re-route) or answered an ask; filing starts over. */
@@ -177,7 +202,8 @@ object RouteCard {
 
     /** Every destination a Re-route or an answer offers, in chip order. */
     val REROUTE_DESTINATIONS = listOf(
-        Destination.TASK, Destination.PROJECT_NOTE, Destination.HEALTH_SET, Destination.HEALTH_DAY,
+        Destination.TASK, Destination.PROJECT_NOTE, Destination.HEALTH_SET,
+        Destination.HEALTH_SESSION_REPEAT, Destination.HEALTH_DAY,
         Destination.HEALTH_NOTE, Destination.PROJECT_DICTATION, Destination.FLOOR_ACTION,
     )
 
@@ -192,6 +218,16 @@ object RouteCard {
         REROUTE_DESTINATIONS
             .filter { it != current || state == CardState.Ask || it == Destination.PROJECT_NOTE || it == Destination.PROJECT_DICTATION }
             .filter { it != Destination.PROJECT_DICTATION || hasAudio }
+
+    const val FILE_IT = "File it"
+    const val REPLACE_AND_FILE = "Replace and file"
+
+    /** On the record and the card when a lost call was undone or re-routed (finding 11). */
+    const val MAY_HAVE_LANDED = "first filing may have landed"
+
+    /** On the record of an undone whole-session log: the server had it and took it back, or had refused it. */
+    const val TAKEN_BACK = "taken back on the server"
+    const val NOT_LOGGED = "nothing was logged"
 
     /** The ask line of a card whose routing failed (review round 2, finding 3). */
     const val ASK_UNROUTED = "Could not work out where this goes. Re-route or Drop."
